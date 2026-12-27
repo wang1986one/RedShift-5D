@@ -29,11 +29,11 @@ For example, take control of a tank while a teammate manages the base. Drive aro
 
 ## TODO
 
-1. Add activation effects and ready-state animations to superweapon buildings.
-2. Replace lower-quality early faction buildings and unit models, and animate more building interactions.
-3. Improve hit feedback for ranged and melee attacks.
-4. Make the AI assistant respond and coordinate more like a human teammate. Training is ongoing.
-5. Explore collaborations with other large mods and improve compatibility.
+- [x] Add activation effects and ready-state animations to superweapon buildings (all six superweapons implemented; ongoing polish).
+- [ ] Replace lower-quality early faction buildings and unit models, and animate more building interactions (first batch of HD faction buildings replaced; units and animations ongoing).
+- [ ] Improve hit feedback for ranged and melee attacks (ranged muzzle, impact, and water feedback improved; melee and hit feel ongoing).
+- [ ] Make the AI assistant respond and coordinate more like a human teammate. Training is ongoing.
+- [ ] Explore collaborations with other large mods and improve compatibility.
 
 <a id="start"></a>
 ## Quick start
