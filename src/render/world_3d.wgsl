@@ -58,24 +58,81 @@ struct Camera3DUniform {
 @group(0) @binding(7) var s_pack_tex: sampler;
 
 fn mc_pack_tex_flags() -> u32 {
-    return u32(round(max(cam.mc_pack_ambient.w, 0.0)));
+    return u32(round(max(cam.mc_pack_ambient.w, 0.0))) & 15u;
 }
 
-// Sample the active shaderpack's REAL cloud/noise PNG (`clouds.png`, `clouds_natural_512_R_8bit.png`,
-// `cloud-water.png`, or `noise.png`/`noises.png`) blended gently with multi-octave domain warp.
-fn mc_pack_cloud_sample(uv: vec2<f32>) -> f32 {
-    let flags = mc_pack_tex_flags();
-    let proc_n = sky_cloud_fbm(uv);
-    if (flags & 1u) == 0u {
-        return proc_n;
+// Quality tier unpacked from bits 4..6 of `mc_pack_ambient.w`:
+// 0 = Low, 1 = Medium, 2 = High (default when unset), 3 = Ultra.
+fn mc_quality_tier() -> u32 {
+    let raw = (u32(round(max(cam.mc_pack_ambient.w, 0.0))) >> 4u) & 7u;
+    if raw == 0u {
+        return 2u;
     }
-    let s1 = textureSampleLevel(t_pack_cloud, s_pack_tex, uv * 0.19 + vec2<f32>(0.13, 0.27), 0.0);
-    let s2 = textureSampleLevel(t_pack_cloud, s_pack_tex, uv * 0.43 - vec2<f32>(0.31, 0.17), 0.0);
-    // Support both single-channel R8 maps (`clouds_natural_512_R_8bit.png`) and RGB/RGBA maps (`clouds.png`, `cloud-water.png`)
-    let v1 = max(s1.r, dot(s1.rgb, vec3<f32>(0.3333)));
-    let v2 = max(s2.r, dot(s2.rgb, vec3<f32>(0.3333)));
-    let tex_n = v1 * 0.68 + v2 * 0.32;
-    return clamp(mix(proc_n, tex_n, 0.72), 0.0, 1.0);
+    return min(raw - 1u, 3u);
+}
+
+fn mc_pack_cloud_is_raw_noise() -> bool {
+    return (u32(round(max(cam.mc_pack_ambient.w, 0.0))) & 128u) != 0u;
+}
+
+fn mc_pack_water_is_raw_noise() -> bool {
+    return (u32(round(max(cam.mc_pack_ambient.w, 0.0))) & 256u) != 0u;
+}
+
+fn mc_pack_cloud_cycles() -> f32 {
+    let raw = (u32(round(max(cam.mc_pack_ambient.w, 0.0))) >> 9u) & 127u;
+    if raw == 0u {
+        return select(8.0, 28.0, mc_pack_cloud_is_raw_noise());
+    }
+    return f32(raw);
+}
+
+// Continuous frequency-normalized, mipmapped sampling of the active shaderpack's REAL cloud PNG
+// (`clouds.png`, `clouds_natural_512_R_8bit.png`, `cloud-water.png`, or `noisetex.png`).
+// Continuously scales UV frequency by `0.38 / cycles_per_tile` and samples hardware trilinear
+// mipmaps (`mip_lod`) so ALL 7 shaderpacks produce broad, cohesive, ripple-free cloud decks
+// while preserving each pack's authentic PNG cloud shapes!
+fn mc_pack_cloud_sample_lod(uv: vec2<f32>, mip_lod: f32) -> f32 {
+    let flags = mc_pack_tex_flags();
+    let suv = uv * vec2<f32>(0.76, 1.24);
+    if (flags & 1u) != 0u {
+        let cyc = mc_pack_cloud_cycles();
+        let f0 = clamp(0.42 / max(cyc, 3.8), 0.012, 0.078);
+        let l0 = clamp(mip_lod, 0.0, 3.2);
+        let l1 = clamp(mip_lod + 0.5, 0.0, 3.6);
+        let l2 = clamp(mip_lod + 1.0, 0.0, 4.0);
+        // Channel R is mean/variance-normalized at upload time for every pack's authentic cloud PNG!
+        let v0 = textureSampleLevel(t_pack_cloud, s_pack_tex, suv * f0 + vec2<f32>(0.11, 0.23), l0).r;
+        let v1 = textureSampleLevel(t_pack_cloud, s_pack_tex, suv * (f0 * 2.15) - vec2<f32>(0.29, 0.17), l1).r;
+        let v2 = textureSampleLevel(t_pack_cloud, s_pack_tex, suv * (f0 * 4.10) + vec2<f32>(0.41, -0.33), l2).r;
+        let raw = v0 * 0.64 + v1 * 0.27 + v2 * 0.09;
+        return smoothstep(0.24, 0.76, raw);
+    }
+    return sky_cloud_fbm(suv * 0.52);
+}
+
+fn mc_pack_cloud_sample(uv: vec2<f32>) -> f32 {
+    return mc_pack_cloud_sample_lod(uv, 0.5);
+}
+
+// Fast 2-tap broad mipmapped cloud lookup for sun self-occlusion, cirrus & reflections
+fn mc_pack_cloud_fast_lod(uv: vec2<f32>, mip_lod: f32) -> f32 {
+    let flags = mc_pack_tex_flags();
+    let suv = uv * vec2<f32>(0.76, 1.24);
+    if (flags & 1u) != 0u {
+        let cyc = mc_pack_cloud_cycles();
+        let f0 = clamp(0.42 / max(cyc, 3.8), 0.012, 0.078);
+        let l0 = clamp(mip_lod, 0.0, 3.2);
+        let l1 = clamp(mip_lod + 0.6, 0.0, 3.8);
+        let v0 = textureSampleLevel(t_pack_cloud, s_pack_tex, suv * f0 + vec2<f32>(0.11, 0.23), l0).r;
+        let v1 = textureSampleLevel(t_pack_cloud, s_pack_tex, suv * (f0 * 2.25) - vec2<f32>(0.29, 0.17), l1).r;
+        return smoothstep(0.22, 0.78, v0 * 0.70 + v1 * 0.30);
+    }
+    return sky_noise(suv * 0.52) * 0.66 + sky_noise(suv * 1.15 + vec2<f32>(3.1, -1.7)) * 0.34;
+}
+
+fn mc_pack_cloud_fast(uv: vec2<f32>) -> f32 {
+    return mc_pack_cloud_fast_lod(uv, 0.8);
 }
 
 // ===========================================================================
@@ -236,7 +293,11 @@ fn fs_skybox(in: SkyVertexOut) -> @location(0) vec4<f32> {
     let p_near = cam.inv_view_proj * vec4<f32>(in.ndc, 0.1, 1.0);
     let p_far = cam.inv_view_proj * vec4<f32>(in.ndc, 0.9, 1.0);
     let ray = normalize(p_far.xyz / p_far.w - p_near.xyz / p_near.w);
-    var col = sky_radiance(ray);
+    var col = select(
+        sky_radiance(ray),
+        mc_sky_radiance_px(ray, 12, in.clip_pos.xy),
+        cam.mc_fx.w > 0.5,
+    );
 
     // Seamless Adaptive Infinite Horizon (Option A):
     // Water edges extend seamlessly into infinite ocean (exact shared mc_water_surface_core),
@@ -486,6 +547,11 @@ fn mc_moon_disc(ray: vec3<f32>, moon_dir: vec3<f32>, night_vis: f32, rain_dim: f
 }
 
 fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
+    let fallback_px = vec2<f32>(ray.x * 1920.0 + ray.z * 731.0, ray.y * 1080.0 - ray.z * 419.0);
+    return mc_sky_radiance_px(ray, cloud_steps, fallback_px);
+}
+
+fn mc_sky_radiance_px(ray: vec3<f32>, cloud_steps: i32, frag_xy: vec2<f32>) -> vec3<f32> {
     let elev = clamp(ray.y, -1.0, 1.0);
     let height = max(elev, 0.0);
     let daylight = cam.mc_sky.y;
@@ -497,16 +563,19 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
     let moon_dir = -true_sun;
     let sun_dot = max(dot(ray, true_sun), 0.0);
 
-    let is_rain = cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5 && cam.sky_params.w != 1.0 && cam.sky_params.w != 4.0;
+    let is_snow_biome = cam.sky_params.w == 1.0;
+    let is_precip = cam.mc_env.w > 0.5 && !lunar;
     let is_storm = cam.mc_env.w > 1.5 && cam.mc_env.w < 2.5;
-    let rain_dim = select(0.0, clamp(cam.mc_fx.x * select(0.36, 0.60, is_storm), 0.0, 0.68), is_rain);
+    let w_int = clamp(cam.mc_fx.x, 0.0, 1.0);
+    let w_curve = smoothstep(0.0, 0.25, w_int) * (0.76 + 0.24 * w_int);
+    let rain_dim_base = select(select(0.84, 0.74, is_snow_biome || cam.mc_env.w >= 2.5), 0.98, is_storm);
+    let rain_dim = select(0.0, clamp(rain_dim_base * w_curve, 0.0, 1.0), is_precip);
     let flash = cam.mc_fx.z;
     let night_vis = clamp(1.0 - daylight * 1.05 - twilight * 0.35, 0.0, 1.0);
 
     // 100% pack-driven atmospheric sky & scattering from real GLSL-extracted uniforms +
     // RA2 Theater -> Minecraft Biome atmospheric analogy (Plains / Snowy Taiga / Desert / Cool Taiga)!
     let night_lift = max(cam.mc_atmos.w, 0.35);
-    let is_snow_biome = cam.sky_params.w == 1.0;
     let is_desert_biome = cam.sky_params.w == 2.0;
     let is_urban_biome = cam.sky_params.w == 3.0;
     let biome_sky_mul = select(
@@ -553,23 +622,31 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
     let end_sky_base = mix(end_hor, end_zen, pow(height, 0.56));
     var sky = select(mix(night_sky, day_sky, daylight), end_sky_base, lunar);
     if !lunar {
-        sky = mix(sky, dusk_sky, twilight * 0.86);
+        sky = mix(sky, dusk_sky, twilight * 0.86 * (1.0 - rain_dim * 0.78));
         // Upper-atmosphere scattering band driven by pack zenith-horizon chromatic contrast
+        let clear_atm = max(1.0 - rain_dim * 1.45, 0.0);
         let ozone_band = exp(-pow((height - 0.22) * 4.5, 2.0)) * (1.0 - sun_az_factor * 0.55);
         let ozone_tint = max(day_zen - day_hor * 0.45, vec3<f32>(0.0)) * vec3<f32>(0.40, 0.28, 0.72);
-        sky += ozone_tint * ozone_band * (0.20 + 0.65 * twilight) * max(1.0 - rain_dim * 1.4, 0.0);
-        // Pack-driven Mie forward scattering lobe around sun
-        let mie = pow(sun_dot, mie_exp) * (mie_gain + twilight * 0.55) * max(1.0 - rain_dim * 1.4, 0.0);
+        sky += ozone_tint * ozone_band * (0.20 + 0.65 * twilight) * clear_atm;
+        // Pack-driven Mie forward scattering lobe around sun (completely blocked by overcast rain/storm clouds)
+        let mie = pow(sun_dot, mie_exp) * (mie_gain + twilight * 0.55) * clear_atm;
         let mie_col = mix(vec3<f32>(1.0, 0.92, 0.76), dusk_hor, twilight * 0.85);
         sky += mie_col * mie * clamp(daylight + twilight, 0.0, 1.0);
-        // Overcast storm sky darkening
-        let storm_base = mix(night_hor * 0.85, mix(vec3<f32>(0.24, 0.30, 0.40), day_hor * 0.48, 0.4), daylight);
-        sky = mix(sky, storm_base * (0.68 + 0.32 * (1.0 - height)), rain_dim * 0.86);
+        // True overcast grey sky darkening (distinct Rain misty grey vs dark Storm charcoal-slate vs Snow overcast)
+        let overcast_day = select(
+            select(vec3<f32>(0.29, 0.33, 0.39), vec3<f32>(0.46, 0.50, 0.56), is_snow_biome),
+            vec3<f32>(0.14, 0.17, 0.23),
+            is_storm,
+        );
+        let overcast_night = select(vec3<f32>(0.06, 0.08, 0.13), vec3<f32>(0.035, 0.048, 0.085), is_storm);
+        let storm_base = mix(overcast_night, overcast_day, daylight);
+        let sky_overcast_mix = clamp(rain_dim * 1.18, 0.0, 0.98);
+        sky = mix(sky, storm_base * (0.74 + 0.26 * (1.0 - height)), sky_overcast_mix);
     }
 
     // Sun disc & corona strictly driven by extracted `sun_squareness` (0=round, 1=vanilla square) & `sun_size`
     if !lunar && cam.mc_sun_pos.w > -0.10 {
-        let sun_vis = smoothstep(-0.08, 0.04, cam.mc_sun_pos.w) * max(1.0 - rain_dim * 1.55, 0.0);
+        let sun_vis = smoothstep(-0.08, 0.04, cam.mc_sun_pos.w) * max(1.0 - rain_dim * 1.50, 0.0);
         let sun_tint = mix(dusk_hor, cam.mc_light_col.rgb, daylight);
         let sun_sz = clamp(cam.mc_pack_horizon.w, 0.50, 2.0);
         let sun_sq = clamp(cam.mc_pack_night.w, 0.0, 1.0);
@@ -605,8 +682,8 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
     // During Rain / Storm / Snow, overcast stratus clouds blanket the ENTIRE sky dome (zero sunny blue holes!).
     let overcast_w = select(
         0.0,
-        clamp(cam.mc_fx.x * select(1.25, 1.45, is_storm), 0.0, 1.0),
-        cam.mc_env.w > 0.5 && !lunar,
+        clamp(w_curve * select(0.94, 1.0, is_storm), 0.0, 1.0),
+        is_precip,
     );
     if cloud_steps > 0 && elev > 0.004 && !lunar && (cam.mc_env.x > 0.01 || overcast_w > 0.05) {
         let weather_cov = overcast_w * 0.55;
@@ -639,118 +716,154 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
         c_top = mix(c_top, top_dusk, twilight * 0.88);
         c_bot = mix(c_bot, bot_dusk, twilight * 0.86);
 
-        let storm_top = mix(vec3<f32>(0.15, 0.20, 0.32), vec3<f32>(0.30, 0.36, 0.46), daylight);
-        let storm_bot = mix(vec3<f32>(0.07, 0.10, 0.17), vec3<f32>(0.13, 0.16, 0.23), daylight);
-        c_top = mix(c_top, storm_top, rain_dim * 0.88);
-        c_bot = mix(c_bot, storm_bot, rain_dim * 0.88);
+        let storm_top_day = select(
+            select(vec3<f32>(0.36, 0.40, 0.46), vec3<f32>(0.54, 0.58, 0.64), is_snow_biome),
+            vec3<f32>(0.18, 0.21, 0.27),
+            is_storm,
+        );
+        let storm_bot_day = select(
+            select(vec3<f32>(0.16, 0.19, 0.24), vec3<f32>(0.28, 0.32, 0.38), is_snow_biome),
+            vec3<f32>(0.075, 0.095, 0.135),
+            is_storm,
+        );
+        let storm_top = mix(select(vec3<f32>(0.08, 0.11, 0.17), vec3<f32>(0.05, 0.07, 0.12), is_storm), storm_top_day, daylight);
+        let storm_bot = mix(select(vec3<f32>(0.035, 0.05, 0.085), vec3<f32>(0.022, 0.032, 0.058), is_storm), storm_bot_day, daylight);
+        let cloud_overcast_mix = clamp(rain_dim * 1.15, 0.0, 0.98);
+        c_top = mix(c_top, storm_top, cloud_overcast_mix);
+        c_bot = mix(c_bot, storm_bot, cloud_overcast_mix);
 
         let silver_tint = mix(
             mix(vec3<f32>(0.56, 0.74, 1.0), cam.mc_light_col.rgb, daylight),
             dusk_hor,
             twilight * 0.88,
-        );
+        ) * max(1.0 - rain_dim * 1.35, 0.0);
 
-        let thresh = mix(1.0 - coverage * 0.78, 0.06, overcast_w);
+        let thresh = mix(0.74 - coverage * 0.44, 0.06, overcast_w);
         let sun_xz = normalize(active_light.xz + vec2<f32>(0.0001, 0.0));
-        // Smooth per-pixel blue-noise dither from ray direction (zero angular moire bands)
-        let jitter = fract(52.9829189 * fract(dot(ray.xz * 731.3 + ray.y * 419.7, vec2<f32>(0.06711056, 0.00583715))));
+        let _frag_unused = frag_xy;
         var cloud_col = vec3<f32>(0.0);
         var cloud_alpha = 0.0;
         var cirrus = 0.0;
 
-        // Physically proportional 3D cloud slab thickness (11%..24% of cloud altitude ->
-        // puffy horizontal cumulus banks with real thickness & ZERO skyscraper stretching or slice combs!)
+        // Compact physical 3D cloud slab thickness for broad, cohesive stretched cumulus decks
+        // with ZERO slice banding and ZERO IGN comb-hatching ripples!
         let y_bot = 1.00 * cloud_h;
         let y_thick = select(
-            (0.10 + 0.08 * c_thick) * cloud_h,
-            (0.055 + 0.045 * c_thick) * cloud_h,
+            (0.034 + 0.022 * c_thick) * cloud_h,
+            (0.048 + 0.038 * c_thick) * cloud_h,
             c_block > 0.5,
         );
-        let denom = height + 0.14 + 0.07 * height * height;
+        let denom = height + 0.16 + 0.08 * height * height;
         let t_bot = y_bot / denom;
         let t_top = (y_bot + y_thick) / denom;
+        let base_mip = clamp(log2(max(t_bot * 0.30, 1.0)), 0.0, 2.4);
 
+        let q_tier = mc_quality_tier();
         if c_block > 0.5 {
-            // Solid 3D extruded Minecraft Story-Mode / voxel clouds (SuperDuperVanilla CLOUD_TYPE=1)
-            // Fine 24-step slab trace across compact thickness gives solid crisp vertical walls & flat undersides!
-            let grid_s = mix(3.4, 2.6, clamp((c_thick - 0.6) * 0.65, 0.0, 1.0));
-            let v_steps = select(12, 24, cloud_steps >= 10);
+            // Exact analytical 2D DDA grid-slab ray-box march for crisp 3D Minecraft Story-Mode
+            // voxel clouds (SuperDuperVanilla CLOUD_TYPE=1) — ZERO horizontal slicing ripples!
+            let grid_s = mix(2.1, 1.6, clamp((c_thick - 0.6) * 0.65, 0.0, 1.0));
+            let p_start = (ray.xz * (t_bot * 0.85) + wind + vec2<f32>(3.7, 7.2)) * grid_s;
+            let p_end = (ray.xz * (t_top * 0.85) + wind + vec2<f32>(3.7, 7.2)) * grid_s;
+            let dp = p_end - p_start;
+            var cell = floor(p_start);
+            let step_d = vec2<f32>(select(-1.0, 1.0, dp.x >= 0.0), select(-1.0, 1.0, dp.y >= 0.0));
+            let inv_dp = vec2<f32>(
+                select(1e6, 1.0 / abs(dp.x), abs(dp.x) > 1e-5),
+                select(1e6, 1.0 / abs(dp.y), abs(dp.y) > 1e-5),
+            );
+            let next_b = cell + max(step_d, vec2<f32>(0.0));
+            var t_max = abs(next_b - p_start) * inv_dp;
+            var cur_u = 0.0;
             var hit = false;
-            for (var i = 0; i < 24; i = i + 1) {
-                if i >= v_steps { break; }
-                let h_frac = f32(i) / f32(v_steps - 1);
-                let t_cur = mix(t_bot, t_top, h_frac);
-                let p_uv = ray.xz * (t_cur * 1.24) + wind + vec2<f32>(3.7, 7.2);
-                let cell_id = floor(p_uv * grid_s);
-                let macro_n = mc_pack_cloud_sample(cell_id / grid_s);
-                if macro_n > thresh + 0.04 {
-                    let is_bottom = i == 0;
-                    let sun_n = mc_pack_cloud_sample((cell_id + sign(sun_xz)) / grid_s);
-                    let sun_open = step(sun_n, thresh + 0.04);
-                    let shade = select(
-                        clamp(0.64 + 0.22 * h_frac + 0.18 * sun_open, 0.42, 1.0),
-                        clamp(0.46 + 0.16 * sun_open, 0.34, 0.76),
-                        is_bottom,
+            var hit_face = 0u; // 0 = bottom, 1 = X-side, 2 = Z-side
+            let voxel_thresh = max(thresh - 0.04, 0.36);
+            for (var i = 0; i < 16; i = i + 1) {
+                let macro_n = mc_pack_cloud_sample_lod(cell / grid_s, min(base_mip, 1.2));
+                if macro_n > voxel_thresh {
+                    let sun_n = mc_pack_cloud_fast_lod((cell + sign(sun_xz)) / grid_s, min(base_mip + 0.3, 1.5));
+                    let sun_open = step(sun_n, voxel_thresh);
+                    let side_lit = select(
+                        clamp(0.68 + 0.16 * cur_u + 0.16 * sun_open, 0.44, 1.0),
+                        clamp(0.56 + 0.14 * cur_u + 0.18 * sun_open, 0.38, 0.96),
+                        hit_face == 2u,
                     );
+                    let shade = select(side_lit, clamp(0.46 + 0.16 * sun_open, 0.34, 0.76), hit_face == 0u);
                     cloud_col = mix(c_bot * 0.92, c_top * 1.04, shade);
-                    cloud_col += silver_tint * clamp(hg * 0.15, 0.0, 0.38) * sun_open * (1.0 - rain_dim * 0.7);
+                    cloud_col += silver_tint * clamp(hg * 0.14, 0.0, 0.36) * sun_open * (1.0 - rain_dim * 0.7);
                     cloud_alpha = 0.92;
                     hit = true;
                     break;
+                }
+                if t_max.x < t_max.y {
+                    cur_u = t_max.x;
+                    if cur_u > 1.0 { break; }
+                    cell.x += step_d.x;
+                    t_max.x += inv_dp.x;
+                    hit_face = 1u;
+                } else {
+                    cur_u = t_max.y;
+                    if cur_u > 1.0 { break; }
+                    cell.y += step_d.y;
+                    t_max.y += inv_dp.y;
+                    hit_face = 2u;
                 }
             }
             if !hit {
                 cloud_alpha = 0.0;
             }
             if c_cirrus > 0.20 {
-                let uv2 = ray.xz * (t_top * 1.65) + wind * 0.55 + vec2<f32>(9.3, -5.1);
-                let c2_id = floor(uv2 * 3.2);
-                let in_l2 = step(thresh + 0.14, mc_pack_cloud_sample(c2_id / 3.2));
-                cirrus = in_l2 * (0.34 * c_cirrus) * (1.0 - rain_dim * 0.7) * (1.0 - cloud_alpha);
+                let uv2 = ray.xz * (t_top * 1.10) + wind * 0.55 + vec2<f32>(9.3, -5.1);
+                let c2_id = floor(uv2 * 2.2);
+                let in_l2 = step(thresh + 0.14, mc_pack_cloud_fast_lod(c2_id / 2.2, base_mip + 0.8));
+                cirrus = in_l2 * (0.30 * c_cirrus) * (1.0 - rain_dim * 0.7) * (1.0 - cloud_alpha);
             }
         } else {
-            // Smooth 16-step 3D Volumetric Raymarched Cumulus Clouds (Bliss, BSL CLOUDS=2,
-            // Complementary Unbound, MakeUp V_CLOUDS=1, Photon CLOUDS_CUMULUS, Solas VOLUMETRIC_CLOUDS)
-            // Compact vertical slab + 16 fine slices eliminates ALL comb/banding artifacts while giving
-            // genuine 3D flat undersides, shaded cloud bellies, and bright sunlit domed tops!
-            let scale_uv = mix(1.18, 0.84, clamp((c_thick - 0.5) / 1.3, 0.0, 1.0));
-            let deep_bot = c_bot * mix(1.02, 0.70, clamp((c_thick - 0.7) / 1.1, 0.0, 1.0));
-            let edge_soft = mix(0.15, 0.26, clamp(1.30 - c_detail * 0.45, 0.0, 1.0));
+            // Smooth Unjittered Analytic-Midpoint 3D Volumetric Cumulus Raymarch:
+            // - Continuous `cycles_per_tile` pack texture scaling + trilinear mipmaps -> ZERO horizon moire!
+            // - Unjittered 16..24 midpoint slices + wide soft edge transition -> ZERO IGN `////` comb ripples
+            //   AND ZERO discrete pancake slice bands (even without TAA)!
+            let scale_uv = mix(0.66, 0.48, clamp((c_thick - 0.5) / 1.3, 0.0, 1.0));
+            let deep_bot = c_bot * mix(1.02, 0.72, clamp((c_thick - 0.7) / 1.1, 0.0, 1.0));
+            let edge_soft = mix(0.24, 0.34, clamp(1.30 - c_detail * 0.40, 0.0, 1.0));
             var trans = 1.0;
             var acc_col = vec3<f32>(0.0);
-            let m_steps = select(6, 16, cloud_steps >= 10);
-            let inv_steps = 1.0 / f32(m_steps);
+            let tier_steps = select(select(select(8, 14, q_tier == 1u), 20, q_tier == 2u), 24, q_tier >= 3u);
+            let m_steps = select(min(cloud_steps, tier_steps), tier_steps, cloud_steps >= 10);
+            let inv_steps = 1.0 / f32(max(m_steps, 1));
 
-            for (var i = 0; i < 16; i = i + 1) {
+            for (var i = 0; i < 24; i = i + 1) {
                 if i >= m_steps || trans < 0.03 { break; }
-                let h_frac = (f32(i) + 0.25 + jitter * 0.50) * inv_steps;
+                let h_frac = (f32(i) + 0.5) * inv_steps;
                 let t_cur = mix(t_bot, t_top, h_frac);
-                let p_xz = ray.xz * (t_cur * 1.24) * scale_uv + wind + vec2<f32>(3.7, 7.2);
+                let p_xz = ray.xz * (t_cur * 0.86) * scale_uv + wind + vec2<f32>(3.7, 7.2);
 
-                let base_in = smoothstep(0.0, 0.18, h_frac);
-                let top_round = 1.0 - smoothstep(0.42, 1.0, h_frac);
-                let v_profile = base_in * (0.30 + 0.70 * top_round);
+                let base_in = smoothstep(0.0, 0.28, h_frac);
+                let top_round = 1.0 - smoothstep(0.38, 1.0, h_frac);
+                let v_profile = base_in * (0.28 + 0.72 * top_round);
 
-                let base_n = mc_pack_cloud_sample(p_xz);
-                let erode = sky_noise(p_xz * (2.6 + c_detail * 1.1) + vec2<f32>(h_frac * 1.4, -h_frac * 1.1)) - 0.5;
-                let h_bias = (1.0 - v_profile) * 0.22;
-                let shaped = base_n + erode * (0.12 + 0.10 * c_detail) * (0.35 + 0.65 * h_frac) - h_bias;
+                let base_n = mc_pack_cloud_sample_lod(p_xz, base_mip);
+                let h_bias = (1.0 - v_profile) * 0.16;
+                let shaped = base_n - h_bias;
                 let dens = smoothstep(thresh, thresh + edge_soft, shaped) * v_profile;
 
                 if dens > 0.004 {
-                    let s1_xz = p_xz + sun_xz * (0.10 * scale_uv);
-                    let s2_xz = p_xz + sun_xz * (0.26 * scale_uv);
-                    let s1 = smoothstep(thresh, thresh + 0.24, mc_pack_cloud_sample(s1_xz) - max(0.0, h_frac - 0.20) * 0.18);
-                    let s2 = smoothstep(thresh, thresh + 0.26, mc_pack_cloud_sample(s2_xz) - max(0.0, h_frac - 0.10) * 0.22);
-                    let sun_occ = s1 * 0.52 + s2 * 0.48 + (1.0 - h_frac) * 0.36;
-                    let beer = exp(-sun_occ * (0.95 + c_thick * 0.58));
-                    let powder = 1.0 - 0.30 * exp(-dens * 4.2);
+                    let s1_xz = p_xz + sun_xz * (0.14 * scale_uv);
+                    let s1 = smoothstep(thresh, thresh + 0.26, mc_pack_cloud_fast_lod(s1_xz, base_mip + 0.5) - max(0.0, h_frac - 0.20) * 0.16);
+                    var sun_occ = s1 * 0.85 + (1.0 - h_frac) * 0.36;
+                    if q_tier >= 2u && cloud_steps >= 10 {
+                        let s2_xz = p_xz + sun_xz * (0.32 * scale_uv);
+                        let s2 = smoothstep(thresh, thresh + 0.28, mc_pack_cloud_fast_lod(s2_xz, base_mip + 0.9) - max(0.0, h_frac - 0.10) * 0.20);
+                        sun_occ = s1 * 0.52 + s2 * 0.48 + (1.0 - h_frac) * 0.36;
+                    }
+                    let beer = exp(-sun_occ * (0.92 + c_thick * 0.55));
+                    let powder = 1.0 - 0.26 * exp(-dens * 4.0);
                     let lit_w = clamp(beer * 0.70 + h_frac * 0.44, 0.0, 1.0);
                     var step_col = mix(deep_bot, c_top, lit_w) * (0.88 + 0.18 * powder);
                     step_col += silver_tint * clamp(hg * (0.22 + mie_str * 0.16), 0.0, 0.92) * beer * (0.35 + 0.65 * h_frac) * (1.0 - rain_dim * 0.78);
                     step_col += vec3<f32>(0.68, 0.84, 1.0) * flash * (0.32 + 0.48 * dens) * rain_dim;
 
-                    let step_a = 1.0 - exp(-dens * (1.65 + c_thick * 0.95) * inv_steps * 4.4);
+                    let step_a = 1.0 - exp(-dens * (1.70 + c_thick * 0.90) * inv_steps * 4.4);
                     acc_col += trans * step_col * step_a;
                     trans *= (1.0 - step_a);
                 }
@@ -758,30 +871,30 @@ fn mc_sky_radiance_ex(ray: vec3<f32>, cloud_steps: i32) -> vec3<f32> {
             cloud_alpha = clamp(1.0 - trans, 0.0, 0.95);
             cloud_col = acc_col / max(cloud_alpha, 0.0001);
 
-            if c_cirrus > 0.05 {
-                let cir_uv = vec2<f32>(ray.xz.x * 1.35 + ray.xz.y * 0.65, ray.xz.y * 2.85 - ray.xz.x * 0.55) * (t_top * 1.45) + wind * 0.45;
-                cirrus = smoothstep(0.50, 0.85, sky_fbm(cir_uv)) * (0.38 * c_cirrus) * (1.0 - rain_dim) * (1.0 - cloud_alpha * 0.85);
+            if c_cirrus > 0.05 && q_tier >= 1u {
+                let cir_uv = vec2<f32>(ray.xz.x * 0.55 + ray.xz.y * 0.25, ray.xz.y * 1.05 - ray.xz.x * 0.22) * (t_top * 0.72) + wind * 0.45;
+                cirrus = smoothstep(0.52, 0.86, mc_pack_cloud_fast_lod(cir_uv, base_mip + 1.0)) * (0.34 * c_cirrus) * (1.0 - rain_dim) * (1.0 - cloud_alpha * 0.85);
             }
         }
 
         let cirrus_col = mix(c_top, silver_tint, 0.35);
 
         // Full-sky overcast cloud deck during Rain / Storm / Snow so the entire sky is blanketed
-        // with rolling dark moody clouds from horizon to zenith (ZERO clear blue holes in rain!).
+        // with rolling dark moody clouds from horizon to zenith (ZERO clear blue holes & ZERO ripples!).
         if overcast_w > 0.05 {
-            let deck_uv = ray.xz * (t_bot * 0.92) + wind * 0.85 + vec2<f32>(1.4, -2.8);
-            let d1 = mc_pack_cloud_sample(deck_uv);
-            let d2 = sky_fbm(deck_uv * 2.1 - wind * 1.2);
-            let billow = clamp(d1 * 0.62 + d2 * 0.38, 0.0, 1.0);
-            let deck_col = mix(c_bot * 0.88, c_top * 0.98, smoothstep(0.22, 0.82, billow))
-                + vec3<f32>(0.62, 0.78, 1.0) * flash * (0.25 + 0.40 * billow);
-            let deck_a = overcast_w * (0.86 + 0.12 * billow);
-            cloud_col = mix(deck_col, cloud_col, clamp(cloud_alpha * (1.0 - overcast_w * 0.35), 0.0, 1.0));
+            let deck_uv = ray.xz * (t_bot * 0.62) + wind * 0.85 + vec2<f32>(1.4, -2.8);
+            let d1 = mc_pack_cloud_sample_lod(deck_uv, base_mip);
+            let d2 = mc_pack_cloud_fast_lod(deck_uv * 2.15 - wind * 1.15, base_mip + 0.8);
+            let billow = clamp(d1 * 0.64 + d2 * 0.36, 0.0, 1.0);
+            let deck_col = mix(c_bot * 0.90, c_top * 0.98, smoothstep(0.18, 0.84, billow))
+                + vec3<f32>(0.55, 0.72, 1.0) * flash * (0.28 + 0.44 * billow);
+            let deck_a = clamp(overcast_w * (0.94 + 0.06 * billow), 0.0, 1.0);
+            cloud_col = mix(deck_col, cloud_col, clamp(cloud_alpha * (1.0 - overcast_w * 0.62), 0.0, 1.0));
             cloud_alpha = max(cloud_alpha, deck_a);
         }
 
         // Smooth atmospheric horizon extinction so distant clouds blend naturally into sky
-        let horiz_fade = smoothstep(0.008, select(0.18, 0.09, overcast_w > 0.25), height);
+        let horiz_fade = smoothstep(0.008, select(0.18, 0.06, overcast_w > 0.25), height);
         let total_a = clamp((cloud_alpha + cirrus) * horiz_fade, 0.0, 0.98);
         let blended_cloud = (cloud_col * cloud_alpha + cirrus_col * cirrus) / max(cloud_alpha + cirrus, 0.0001);
         sky = mix(sky, blended_cloud, total_a);
@@ -871,6 +984,11 @@ fn mc_relight(
     let view_dir = eye_vec / eye_len;
 
     let is_rain = cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5 && cam.sky_params.w != 1.0 && cam.sky_params.w != 4.0;
+    let is_precip = cam.mc_env.w > 0.5 && cam.sky_params.w != 4.0;
+    let is_storm = cam.mc_env.w > 1.5 && cam.mc_env.w < 2.5;
+    let w_int = clamp(cam.mc_fx.x, 0.0, 1.0);
+    let w_curve = smoothstep(0.0, 0.25, w_int) * (0.76 + 0.24 * w_int);
+    let overcast_dim = select(0.0, clamp(select(0.84, 0.98, is_storm) * w_curve, 0.0, 1.0), is_precip);
     let wet = select(0.0, cam.mc_fx.y, is_rain);
     let flash = cam.mc_fx.z;
 
@@ -906,31 +1024,40 @@ fn mc_relight(
         daylight,
     );
     let direct_boost = select(1.68, 1.48, is_terrain);
-    let shadow_depth = select(0.86, 0.89, is_terrain);
-    sky_amb = mix(sky_amb, cam.mc_pack_dusk.rgb * 0.42, twilight * 0.72);
+    let base_shadow_depth = select(0.86, 0.89, is_terrain);
+    // Soften razor-sharp sunny midday shadows into diffused overcast shadows during Rain / Storm
+    let shadow_depth = mix(base_shadow_depth, select(0.30, 0.20, is_storm), overcast_dim * 0.88);
+    sky_amb = mix(sky_amb, cam.mc_pack_dusk.rgb * 0.42, twilight * 0.72 * (1.0 - overcast_dim * 0.75));
+    let overcast_sky_amb = mix(
+        vec3<f32>(0.08, 0.11, 0.17) * night_lift,
+        select(vec3<f32>(0.26, 0.30, 0.36), vec3<f32>(0.18, 0.21, 0.27), is_storm),
+        daylight,
+    );
+    sky_amb = mix(sky_amb, overcast_sky_amb, overcast_dim * 0.78);
     let hemi = mix(gnd_amb, sky_amb, n.y * 0.5 + 0.5);
 
     let ndotl = max(dot(n, key_dir), 0.0);
     // Crisp directional modeling with slight subtle wrap on vertical unit faces
     let eff_ndotl = select(ndotl, max(ndotl, 0.08 * max(dot(n, key_dir) * 0.5 + 0.5, 0.0)), !is_terrain);
-    let cloud_sh = mc_cloud_shadow(world_pos);
+    let cloud_sh = mc_cloud_shadow(world_pos) * (1.0 - overcast_dim);
     let total_occ = clamp(max(shadow_occ, cloud_sh), 0.0, 1.0);
     let direct_vis = 1.0 - total_occ * shadow_depth;
     let direct = key_col * (eff_ndotl * direct_vis) * direct_boost;
     let flash_fill = vec3<f32>(0.58, 0.74, 1.0) * flash * 0.42 * (0.45 + 0.55 * max(n.y, 0.0));
 
-    let amb_mul = select(0.92, 0.82, is_terrain) * (1.0 - wet * 0.14);
+    let amb_mul = select(0.92, 0.82, is_terrain) * (1.0 - wet * 0.12);
     var col = base_rgb * (hemi * amb_mul + direct + flash_fill);
-    // MC foliage subsurface translucency on grass/trees (mat_kind == 1u) under backlit sun
-    if mat_kind == 1u && daylight > 0.05 {
-        let sss = pow(max(dot(-view_dir, key_dir), 0.0), 3.0) * direct_vis * daylight;
+    // MC foliage subsurface translucency on grass/trees (mat_kind == 1u) under backlit sun (suppressed in overcast)
+    if mat_kind == 1u && daylight > 0.05 && overcast_dim < 0.75 {
+        let sss = pow(max(dot(-view_dir, key_dir), 0.0), 3.0) * direct_vis * daylight * max(1.0 - overcast_dim * 1.35, 0.0);
         col += base_rgb * key_col * (0.28 * sss);
     }
 
     // Punchy specular sheen + sharp metallic highlight glint + rain clearcoat + live skybox IBL reflection!
     let h_vec = normalize(key_dir + view_dir);
     let ndoth = max(dot(n, h_vec), 0.0);
-    let eff_spec = spec_amt * select(1.45, 2.15, !is_terrain) + wet * 0.42;
+    let dry_spec_mul = 1.0 - overcast_dim * 0.58;
+    let eff_spec = spec_amt * select(1.45, 2.15, !is_terrain) * dry_spec_mul + wet * 0.42;
     let eff_pow = mix(shininess, 64.0, wet * 0.78);
     let spec_vis = (0.42 + 0.58 * max(n.y, 0.0)) * direct_vis;
     let spec_broad = pow(ndoth, eff_pow) * eff_spec;
@@ -1215,17 +1342,25 @@ fn sample_sun_shadow(sc: vec3<f32>, frag_xy: vec2<f32>, bias: f32, fog: f32) -> 
     // Photon crisp-physical (1.48), BSL soft dreamy (2.35), SEUS/Bliss wide VPS soft (2.65..2.75)!
     let pack_soft = clamp(cam.mc_fog.w, 0.65, 3.0);
     let radius = select(1.15, pack_soft, cam.mc_fx.w > 0.5) * inv_dim;
-    var visible = 0.0;
-    const GOLDEN: f32 = 2.3999632;
-    for (var i = 0; i < 9; i = i + 1) {
-        let fi = f32(i) + 0.5;
-        let r = sqrt(fi / 9.0) * radius;
-        let a = fi * GOLDEN + rot;
-        let off = vec2<f32>(cos(a), sin(a)) * r;
-        visible += textureSampleCompareLevel(shadow_map, shadow_sampler, coords + off, sc.z - bias);
-    }
     let sh_fade = select(smoothstep(0.28, 0.89, cam.sky_params.z), 1.0, cam.mc_fx.w > 0.5);
-    return (1.0 - visible / 9.0) * (1.0 - smoothstep(0.80, 1.0, edge)) * smoothstep(0.50, 0.98, fog) * sh_fade;
+    let q_tier = select(2u, mc_quality_tier(), cam.mc_fx.w > 0.5);
+    let taps = select(select(1, 5, q_tier == 1u), 9, q_tier >= 2u);
+    var visible = 0.0;
+    if taps == 1 {
+        visible = textureSampleCompareLevel(shadow_map, shadow_sampler, coords, sc.z - bias);
+    } else {
+        const GOLDEN: f32 = 2.3999632;
+        for (var i = 0; i < 9; i = i + 1) {
+            if i >= taps { break; }
+            let fi = f32(i) + 0.5;
+            let r = sqrt(fi / f32(taps)) * radius;
+            let a = fi * GOLDEN + rot;
+            let off = vec2<f32>(cos(a), sin(a)) * r;
+            visible += textureSampleCompareLevel(shadow_map, shadow_sampler, coords + off, sc.z - bias);
+        }
+        visible /= f32(taps);
+    }
+    return (1.0 - visible) * (1.0 - smoothstep(0.80, 1.0, edge)) * smoothstep(0.50, 0.98, fog) * sh_fade;
 }
 
 // Multi-octave organic island shoreline warp: turns straight square map borders
@@ -1598,7 +1733,11 @@ fn mc_water_surface_core(
     let distance_eye = max(length(delta), 0.001);
     let view = delta / distance_eye;
     let detail = 1.0 - smoothstep(10.0, 44.0, distance_eye);
-    let deep = smoothstep(0.0, 4.0, shore);
+    // Organic multi-octave noise perturbation on coarse cell-corner `shore` distance so
+    // shallow-to-deep transitions NEVER trace 90-deg grid squares around sea-rocks or coasts!
+    let shore_jitter = (sky_noise(p * 0.45) - 0.5) * 0.90 + (sky_noise(p * 1.18 + vec2<f32>(7.3, -4.1)) - 0.5) * 0.36;
+    let organic_shore = max(0.0, shore + shore_jitter);
+    let deep = smoothstep(0.0, 5.8, organic_shore);
     let daylight = cam.mc_sky.y;
     let twilight = cam.mc_sky.z;
     let is_rain = cam.mc_env.w > 0.5 && cam.mc_env.w < 2.5 && cam.sky_params.w != 1.0 && cam.sky_params.w != 4.0;
@@ -1611,52 +1750,87 @@ fn mc_water_surface_core(
     let wave_speed = max(cam.mc_water.z, 0.15);
     let caustic_mult = max(cam.mc_water.w, 0.0);
 
-    // Identical multi-octave Gerstner swells + directional cross-chop on both map & outer sea
+    // Pure Shaderpack Water Surface Waves:
+    // When the active shaderpack provides its OWN real water normal/noise PNG (`t_pack_water`),
+    // drive wave normals & surface undulation 100% from the pack's own texture (ZERO forced
+    // universal procedural wave/spiderweb overlay!) so every shaderpack has unmistakably unique water!
     let wt = t * wave_speed;
     let fp = p * wave_freq;
     let flow = vec2<f32>(0.48, -0.34) * wt;
-    let drift = vec2<f32>(
-        sky_noise(fp * 0.78 + flow * 0.42),
-        sky_noise(fp * 1.38 - flow.yx * 0.62),
-    ) - 0.5;
-    let qw = fp + drift * 0.22;
-    let w1 = sky_noise(qw * vec2<f32>(2.4, 3.6) + flow);
-    let w2 = sky_noise(qw * vec2<f32>(5.2, 6.8) - flow.yx * 1.35);
-    let swell = dot(qw, vec2<f32>(3.2, 6.4)) - 1.95 * wt + w1 * 3.1;
-    let ripple = dot(qw, vec2<f32>(-8.5, 13.0)) + 2.6 * wt + w2 * 3.2;
     let short_wave = 1.0 - smoothstep(18.0, 68.0, distance_eye);
     let far_damp = exp(-max(distance_eye - 48.0, 0.0) * 0.0085);
-    var slope = vec2<f32>(0.044, 0.070) * cos(swell)
-        + vec2<f32>(-0.036, 0.052) * cos(ripple) * short_wave
-        + (vec2<f32>(w1, w2) - 0.5) * 0.16;
-    var fine_crest = 0.0;
-    if detail > 0.001 {
-        let silk = sky_noise(fp * vec2<f32>(13.5, 21.0) + flow * 2.4);
-        fine_crest = sin(ripple * 1.75 + 4.4 * silk - wt * 1.9) * detail;
-        slope += vec2<f32>((silk - 0.5) * detail, fine_crest) * 0.078;
-    }
-    // Sample the active shaderpack's REAL water normal/noise PNG (`water_256_RG_8bit.png`, `cloud-water.png`, `noise.png`)
     let w_tex_flags = mc_pack_tex_flags();
+    var slope = vec2<f32>(0.0);
+    var wave_h = 0.0;
+    var w1 = 0.5;
+    var w2 = 0.5;
     if (w_tex_flags & 2u) != 0u {
-        let uv_a = fp * 0.14 + flow * 0.08;
-        let uv_b = fp * 0.27 - flow.yx * 0.11;
         if (w_tex_flags & 4u) != 0u {
             // Direct RG tangent-space water normal map (e.g. MakeUp water_256_RG_8bit.png)
-            let n_a = textureSampleLevel(t_pack_water, s_pack_tex, uv_a, 0.0).rg * 2.0 - 1.0;
-            let n_b = textureSampleLevel(t_pack_water, s_pack_tex, uv_b, 0.0).rg * 2.0 - 1.0;
-            slope = mix(slope, (n_a * 0.62 + n_b * 0.38) * 0.28, 0.65);
+            let uv_a = fp * 0.14 + flow * 0.075;
+            let uv_b = fp * 0.25 - flow.yx * 0.095;
+            let s_a = textureSampleLevel(t_pack_water, s_pack_tex, uv_a, 0.0);
+            let s_b = textureSampleLevel(t_pack_water, s_pack_tex, uv_b, 0.0);
+            let n_a = s_a.rg * 2.0 - 1.0;
+            let n_b = s_b.rg * 2.0 - 1.0;
+            slope = (n_a * 0.62 + n_b * 0.38) * 0.34;
+            wave_h = ((s_a.b + s_b.b) * 0.5 - 0.5) * 0.7;
+            w1 = s_a.r;
+            w2 = s_b.g;
+        } else if mc_pack_water_is_raw_noise() {
+            // Uncorrelated raw noise texture (BSL/Photon/Solas/Bliss/SDV `noisetex.png`):
+            // Authentic low-frequency bilinear multi-octave wave heightmap (eliminates TV-static sparkle!)
+            let uv0 = fp * vec2<f32>(0.015, 0.022) + flow * 0.011;
+            let uv1 = fp * vec2<f32>(0.036, 0.028) - flow.yx * 0.016;
+            let uv2 = fp * vec2<f32>(0.074, 0.082) + flow * 0.022;
+            let w2_wt = 0.14 * short_wave;
+            let eps0 = 0.0020;
+            let eps1 = 0.0032;
+            let eps2 = 0.0050;
+            let h0 = textureSampleLevel(t_pack_water, s_pack_tex, uv0, 0.0).r * 0.58
+                   + textureSampleLevel(t_pack_water, s_pack_tex, uv1, 0.0).g * 0.28
+                   + textureSampleLevel(t_pack_water, s_pack_tex, uv2, 0.0).b * w2_wt;
+            let hx = textureSampleLevel(t_pack_water, s_pack_tex, uv0 + vec2<f32>(eps0, 0.0), 0.0).r * 0.58
+                   + textureSampleLevel(t_pack_water, s_pack_tex, uv1 + vec2<f32>(eps1, 0.0), 0.0).g * 0.28
+                   + textureSampleLevel(t_pack_water, s_pack_tex, uv2 + vec2<f32>(eps2, 0.0), 0.0).b * w2_wt;
+            let hz = textureSampleLevel(t_pack_water, s_pack_tex, uv0 + vec2<f32>(0.0, eps0), 0.0).r * 0.58
+                   + textureSampleLevel(t_pack_water, s_pack_tex, uv1 + vec2<f32>(0.0, eps1), 0.0).g * 0.28
+                   + textureSampleLevel(t_pack_water, s_pack_tex, uv2 + vec2<f32>(0.0, eps2), 0.0).b * w2_wt;
+            slope = vec2<f32>(h0 - hx, h0 - hz) * 1.45;
+            wave_h = (h0 - 0.5) * 1.1;
+            w1 = h0;
+            w2 = fract(h0 * 2.1 + 0.19);
         } else {
-            // Real height/noise map finite-difference normal gradient (Complementary cloud-water.png, BSL/Solas/Photon/Bliss noise.png)
-            let eps = 0.012;
+            // Smooth pre-baked wave heightmap (Complementary cloud-water.png) — 100% pure pack texture!
+            let uv_a = fp * 0.14 + flow * 0.075;
+            let uv_b = fp * 0.25 - flow.yx * 0.095;
+            let eps = 0.010;
             let h0 = textureSampleLevel(t_pack_water, s_pack_tex, uv_a, 0.0).r * 0.62
                    + textureSampleLevel(t_pack_water, s_pack_tex, uv_b, 0.0).g * 0.38;
             let hx = textureSampleLevel(t_pack_water, s_pack_tex, uv_a + vec2<f32>(eps, 0.0), 0.0).r * 0.62
                    + textureSampleLevel(t_pack_water, s_pack_tex, uv_b + vec2<f32>(eps, 0.0), 0.0).g * 0.38;
             let hz = textureSampleLevel(t_pack_water, s_pack_tex, uv_a + vec2<f32>(0.0, eps), 0.0).r * 0.62
                    + textureSampleLevel(t_pack_water, s_pack_tex, uv_b + vec2<f32>(0.0, eps), 0.0).g * 0.38;
-            let tex_slope = vec2<f32>(h0 - hx, h0 - hz) * 2.2;
-            slope = mix(slope, slope * 0.45 + tex_slope, 0.62);
+            slope = vec2<f32>(h0 - hx, h0 - hz) * 3.8;
+            wave_h = (h0 - 0.5) * 0.9;
+            w1 = h0;
+            w2 = fract(h0 * 2.3 + 0.17);
         }
+    } else {
+        // Fallback procedural Gerstner swells ONLY if a shaderpack has no water texture at all
+        let drift = vec2<f32>(
+            sky_noise(fp * 0.78 + flow * 0.42),
+            sky_noise(fp * 1.38 - flow.yx * 0.62),
+        ) - 0.5;
+        let qw = fp + drift * 0.22;
+        w1 = sky_noise(qw * vec2<f32>(2.4, 3.6) + flow);
+        w2 = sky_noise(qw * vec2<f32>(5.2, 6.8) - flow.yx * 1.35);
+        let swell = dot(qw, vec2<f32>(3.2, 6.4)) - 1.95 * wt + w1 * 3.1;
+        let ripple = dot(qw, vec2<f32>(-8.5, 13.0)) + 2.6 * wt + w2 * 3.2;
+        slope = vec2<f32>(0.044, 0.070) * cos(swell)
+            + vec2<f32>(-0.036, 0.052) * cos(ripple) * short_wave
+            + (vec2<f32>(w1, w2) - 0.5) * 0.16;
+        wave_h = 0.30 * sin(swell) + 0.16 * sin(ripple) * short_wave;
     }
     slope *= wave_amp * (0.62 + 0.38 * detail) * (0.74 + 0.26 * deep) * far_damp;
     slope += mc_raindrop_ripple(p, t, rain_wet, detail) * 0.22;
@@ -1693,8 +1867,15 @@ fn mc_water_surface_core(
 
     let n = normalize(vec3<f32>(-slope.x, 1.0, -slope.y));
     let ray = reflect(-view, n);
-    // Live reflection of full shaderpack sky (volumetric clouds, sun, moon, Milky Way, stars, lightning)
-    var reflected = mc_sky_radiance_ex(vec3<f32>(ray.x, max(ray.y, 0.02), ray.z), select(4, 6, allow_local));
+    // Quality-scaled live reflection of shaderpack sky & clouds:
+    // Outer open ocean (`!allow_local`) caps at 2 steps (zero distant waste); playable water scales 0/2/4/6 by quality!
+    let q_tier = mc_quality_tier();
+    let refl_cloud_steps = select(
+        select(0, 2, q_tier >= 2u),
+        select(select(select(0, 2, q_tier == 1u), 4, q_tier == 2u), 6, q_tier >= 3u),
+        allow_local,
+    );
+    var reflected = mc_sky_radiance_ex(vec3<f32>(ray.x, max(ray.y, 0.02), ray.z), refl_cloud_steps);
     let planar_alpha = clamp(planar_alpha_in, 0.0, 0.96);
     if planar_alpha > 0.001 {
         reflected = mix(reflected, planar_srgb, planar_alpha);
@@ -1716,8 +1897,8 @@ fn mc_water_surface_core(
         style_mod = mix(1.0, 0.80 + 0.40 * blk, w_stylize * 0.75 * far_damp);
     }
 
-    let shallow_day = clamp(w_tint * (0.48 + 0.30 * w_clarity), vec3<f32>(0.015, 0.06, 0.08), vec3<f32>(0.65, 0.85, 0.92));
-    let deep_day = clamp(w_tint * w_tint * (0.34 + 0.14 * w_clarity), vec3<f32>(0.005, 0.02, 0.045), vec3<f32>(0.26, 0.42, 0.58));
+    let shallow_day = clamp(w_tint * (0.50 + 0.28 * w_clarity), vec3<f32>(0.035, 0.095, 0.14), vec3<f32>(0.65, 0.85, 0.92));
+    let deep_day = clamp(w_tint * (0.28 + 0.16 * w_clarity), vec3<f32>(0.022, 0.058, 0.105), vec3<f32>(0.32, 0.48, 0.62));
     let shallow_night = shallow_day * 0.22 + cam.mc_pack_night.rgb * 0.14;
     let deep_night = deep_day * 0.26 + cam.mc_pack_night.rgb * 0.10;
     let spec_sharp = mix(140.0, 440.0, clamp((w_sharp - 0.4) / 1.5, 0.0, 1.0));
@@ -1727,22 +1908,23 @@ fn mc_water_surface_core(
         mix(deep_night, deep_day, daylight),
         deep,
     ) * style_mod;
-    body = mix(body, body * vec3<f32>(1.15, 0.78, 0.62) + cam.mc_pack_dusk.rgb * 0.03, twilight * 0.55);
+    body = mix(body, body * vec3<f32>(1.15, 0.78, 0.62) + cam.mc_pack_dusk.rgb * 0.03, twilight * 0.55 * (1.0 - rain_wet * 0.75));
+    // Cool, moody overcast water absorption during Rain / Storm
+    body = mix(body, body * vec3<f32>(0.52, 0.58, 0.68), clamp(rain_wet * 0.95, 0.0, 0.82));
 
-    // Sculpted 3D wave trough/crest subsurface scattering
-    let wave_crest = (0.34 * sin(swell) + 0.20 * sin(ripple) * short_wave + 0.14 * fine_crest) * far_damp;
-    body += w_tint * 0.14 * max(wave_crest, -0.35) * (0.25 + 0.75 * daylight) * w_clarity;
+    // Subtle pack-driven subsurface crest highlight (derived from the pack's own water texture,
+    // with NO universal glowing turquoise spiderweb caustic overlay!)
+    body += w_tint * 0.11 * max(wave_h * far_damp, -0.25) * (0.25 + 0.75 * daylight) * w_clarity * (1.0 - rain_wet * 0.70);
 
-    // Dual-layer animated caustics strictly in shallow coastal water
+    // Gentle shallow seabed sunlight refraction directly from the pack's own water texture
     var caustics = vec3<f32>(0.0);
-    if deep < 0.98 && caustic_mult > 0.01 {
+    if deep < 0.92 && caustic_mult > 0.01 && (w_tex_flags & 2u) != 0u {
         let refr = refract(-view, n, 1.0 / 1.333);
-        let bed = p + refr.xz * (0.14 + 0.56 * deep) / max(-refr.y, 0.24);
-        let c1 = sky_noise(bed * 4.0 + flow * 0.85);
-        let c2 = sky_noise(bed * 6.2 - flow.yx * 1.15);
-        let caustic_web = pow(clamp(1.0 - abs(c1 - c2) * 3.8, 0.0, 1.0), 2.8);
-        caustics = mix(vec3<f32>(0.12, 0.28, 0.32), w_tint * 0.65, 0.55) * caustic_web * caustic_mult * (1.0 - deep)
-            * (0.18 + 0.82 * daylight) * (1.0 - rain_wet * 0.50);
+        let bed = (p + refr.xz * (0.14 + 0.48 * deep) / max(-refr.y, 0.26)) * wave_freq;
+        let ct = textureSampleLevel(t_pack_water, s_pack_tex, bed * 0.18 + flow * 0.06, 0.0);
+        let c_val = smoothstep(0.55, 0.92, max(ct.r, ct.g));
+        caustics = w_tint * 0.28 * c_val * min(caustic_mult, 1.0) * (1.0 - deep)
+            * (0.15 + 0.85 * daylight) * max(1.0 - rain_wet * 1.35, 0.0);
     }
 
     // Physical Schlick Fresnel reflection (clear water shows more body tint; deep glassy water mirrors more sky)
@@ -1756,28 +1938,28 @@ fn mc_water_surface_core(
     );
     var rgb = mix((body + caustics) * tint, reflected, refl_mix);
 
-    // Crisp Sun & Moon glitter path stretching seamlessly across map & horizon waves
+    // Crisp Sun & Moon glitter path stretching seamlessly across map & horizon waves (blocked by overcast rain/storm)
     let true_sun = normalize(cam.mc_sun_pos.xyz + vec3<f32>(0.0, 0.0001, 0.0));
     let moon_dir = -true_sun;
     if cam.mc_sun_pos.w > -0.06 {
         let s_spec = max(0.0, dot(true_sun, ray));
         let s_col = mix(cam.mc_pack_dusk.rgb, cam.mc_light_col.rgb, daylight);
-        let vis = smoothstep(-0.06, 0.05, cam.mc_sun_pos.w) * (1.0 - rain_wet * 0.65);
+        let vis = smoothstep(-0.06, 0.05, cam.mc_sun_pos.w) * max(1.0 - rain_wet * 1.45, 0.0);
         rgb += s_col * vis * (0.20 * pow(s_spec, 34.0) + spec_gain * pow(s_spec, spec_sharp));
     }
     if daylight < 0.75 {
         let m_spec = max(0.0, dot(moon_dir, ray));
-        let m_vis = (1.0 - daylight) * (1.0 - rain_wet * 0.65);
+        let m_vis = (1.0 - daylight) * max(1.0 - rain_wet * 1.45, 0.0);
         rgb += vec3<f32>(0.68, 0.80, 1.0) * m_vis * (0.14 * pow(m_spec, 30.0) + 0.68 * pow(m_spec, 210.0));
     }
     if flash > 0.01 {
         rgb += vec3<f32>(0.55, 0.70, 1.0) * flash * 0.36;
     }
 
-    // Shoreline & wave-crest whitecaps strictly driven by pack's extracted `water_foam` (`WATER_FOAM` / `WATER_FOAM_I`)
-    let shore_foam = smoothstep(0.24 + w_foam * 0.16, 0.0, shore) * (0.26 + 0.28 * sin(t * 2.2 + shore * 9.0 + w1 * 5.0));
-    let crest_foam = smoothstep(0.46, 0.74, wave_crest * w_sharp) * max(w_foam - 0.45, 0.0) * 0.22;
-    let foam_amt = clamp(max(froth, shore_foam * (0.18 + 0.45 * w_foam) + crest_foam), 0.0, 0.85);
+    // Wave-crest whitecaps & ship wakes only — NEVER paint a grid-aligned pale foam band from
+    // coarse `shore == 0` cell corners (which caused blocky square halos around sea-rocks & coasts!).
+    let crest_foam = smoothstep(0.28, 0.56, wave_h * w_sharp) * max(w_foam - 0.45, 0.0) * 0.22;
+    let foam_amt = clamp(max(froth, crest_foam), 0.0, 0.85);
     let foam_col = mix(vec3<f32>(0.10, 0.14, 0.22), vec3<f32>(0.88, 0.95, 1.0), daylight);
     return WaterSample(mix(rgb, foam_col, foam_amt), n);
 }
@@ -1801,9 +1983,17 @@ fn mc_water_surface(pos: vec3<f32>, shore: f32, tint: vec3<f32>) -> WaterSample 
         let wt = cam.sky_params.x * max(cam.mc_water.z, 0.15);
         let fp = pos.xz * max(cam.mc_water.x, 0.35);
         let flow = vec2<f32>(0.48, -0.34) * wt;
-        let w1 = sky_noise(fp * vec2<f32>(2.4, 3.6) + flow);
-        let swell = dot(fp, vec2<f32>(3.2, 6.4)) - 1.95 * wt + w1 * 3.1;
-        let ripple_off = vec2<f32>(0.044, 0.070) * cos(swell) * max(cam.mc_water.y, 0.15);
+        var ripple_off: vec2<f32>;
+        if (mc_pack_tex_flags() & 2u) != 0u {
+            let r_scale = select(0.14, 0.020, mc_pack_water_is_raw_noise());
+            let r_flow = select(0.075, 0.012, mc_pack_water_is_raw_noise());
+            let s_r = textureSampleLevel(t_pack_water, s_pack_tex, fp * r_scale + flow * r_flow, 0.0);
+            ripple_off = (s_r.rg - 0.5) * 0.18 * max(cam.mc_water.y, 0.15);
+        } else {
+            let w1 = sky_noise(fp * vec2<f32>(2.4, 3.6) + flow);
+            let swell = dot(fp, vec2<f32>(3.2, 6.4)) - 1.95 * wt + w1 * 3.1;
+            ripple_off = vec2<f32>(0.044, 0.070) * cos(swell) * max(cam.mc_water.y, 0.15);
+        }
         let clip = cam.view_proj * vec4<f32>(pos, 1.0);
         let base_uv = clip.xy / max(0.001, clip.w) * vec2<f32>(0.5, -0.5) + 0.5;
         let uv = base_uv + ripple_off * vec2<f32>(0.042, 0.088);
@@ -2100,6 +2290,258 @@ fn mc_cliff_micro_detail(p: vec3<f32>) -> f32 {
     return clamp(0.56 + grain - (1.0 - flute) * 0.34 - (1.0 - strata) * 0.14, 0.0, 1.0);
 }
 
+// Stochastic 2x2 cell-blended sampling of the current map's REAL RA2 clear ground TMP tile
+// (`TileKey(0,0,0)` inside `t_terrain`) so outer terrain matches the playable map's exact pixel
+// grain, hue, saturation, and brightness with ZERO color seam and ZERO repeating tile grid!
+fn sample_outer_ra2_ground(p: vec2<f32>, center_uv: vec2<f32>) -> vec3<f32> {
+    let dims = vec2<f32>(textureDimensions(t_terrain));
+    // Safe inscribed solid rectangle inside the 60x30 RA2 isometric clear tile diamond
+    let half_uv = vec2<f32>(11.0, 5.5) / max(dims, vec2<f32>(64.0));
+    let q = p * 0.58;
+    let i = floor(q);
+    let f = fract(q);
+    let w = f * f * (3.0 - 2.0 * f);
+
+    let o00 = vec2<f32>(sky_hash(i), sky_hash(i + vec2<f32>(17.0, 31.0)));
+    let o10 = vec2<f32>(sky_hash(i + vec2<f32>(1.0, 0.0)), sky_hash(i + vec2<f32>(18.0, 31.0)));
+    let o01 = vec2<f32>(sky_hash(i + vec2<f32>(0.0, 1.0)), sky_hash(i + vec2<f32>(17.0, 32.0)));
+    let o11 = vec2<f32>(sky_hash(i + vec2<f32>(1.0, 1.0)), sky_hash(i + vec2<f32>(18.0, 32.0)));
+
+    let u00 = (abs(fract(q * 0.5 + o00) * 2.0 - 1.0) * 2.0 - 1.0) * half_uv;
+    let u10 = (abs(fract(q * 0.5 + o10) * 2.0 - 1.0) * 2.0 - 1.0) * half_uv;
+    let u01 = (abs(fract(q * 0.5 + o01) * 2.0 - 1.0) * 2.0 - 1.0) * half_uv;
+    let u11 = (abs(fract(q * 0.5 + o11) * 2.0 - 1.0) * 2.0 - 1.0) * half_uv;
+
+    let s00 = textureSampleLevel(t_terrain, s_terrain, center_uv + u00, 0.0).rgb;
+    let s10 = textureSampleLevel(t_terrain, s_terrain, center_uv + u10, 0.0).rgb;
+    let s01 = textureSampleLevel(t_terrain, s_terrain, center_uv + u01, 0.0).rgb;
+    let s11 = textureSampleLevel(t_terrain, s_terrain, center_uv + u11, 0.0).rgb;
+    return mix(mix(s00, s10, w.x), mix(s01, s11, w.x), w.y);
+}
+
+// Seamless 3D Procedural Noise Outer-Map Terrain Fragment Shader (`in.water.x < -0.5`):
+// Anchors the near-to-mid outer landscape directly to the current map's REAL `t_terrain` RA2 ground
+// texture & exact color palette (eliminating inside-vs-outside color/style seams!), transitions
+// Urban borders through realistic city outskirts (asphalt streets/sidewalks/courtyards -> greenbelt
+// -> grassy hills), and matches playable coastal shallow-to-deep water gradients seamlessly!
+fn outer_terrain_land_3d(
+    world_pos: vec3<f32>,
+    base_n: vec3<f32>,
+    dist_out: f32,
+    rel_h: f32,
+    road_w: f32,
+    biome_rgb: vec3<f32>,
+    clear_uv: vec2<f32>,
+    mc_on: bool,
+) -> vec3<f32> {
+    let p = world_pos.xz;
+    let is_snow = cam.sky_params.w == 1.0;
+    let is_desert = cam.sky_params.w == 2.0;
+    let is_urban = cam.sky_params.w == 3.0;
+    let is_lunar = cam.sky_params.w == 4.0;
+    let dist_eye = length(cam.water_eye.xyz - world_pos);
+    let close_detail = 1.0 - smoothstep(14.0, 68.0, dist_eye);
+    let mid_detail = 1.0 - smoothstep(32.0, 175.0, dist_eye);
+
+    let has_atlas = clear_uv.x > 0.0001 || clear_uv.y > 0.0001;
+    let ra2_tile = select(biome_rgb, sample_outer_ra2_ground(p, clear_uv), has_atlas);
+    // Right outside the map border (`0..14` cells), stay 100% locked to the real RA2 tile texture &
+    // exact luminance so there is ZERO visible seam between playable ground and outer ground!
+    let macro_in = smoothstep(2.5, 22.0, dist_out);
+    let far_biome_w = smoothstep(10.0, 38.0, dist_out);
+
+    let macro_n = sky_fbm(p * 0.055 + vec2<f32>(3.1, -5.7));
+    let clump_n = sky_fbm(p * 0.32 + vec2<f32>(-4.2, 7.9));
+    let turf_n = sky_fbm(p * 2.15 + vec2<f32>(1.7, 2.3));
+    let blade_n = sky_noise(p * 10.5 + vec2<f32>(6.4, -3.8));
+
+    // Gently harmonize border_rgb tint shifts (e.g. beach/road border edge) without breaking tile match
+    let base_albedo = mix(ra2_tile, biome_rgb, 0.16 * macro_in);
+    var albedo = base_albedo * (
+        1.0
+        + (macro_n - 0.5) * 0.24 * macro_in
+        + (clump_n - 0.5) * 0.18 * mid_detail * macro_in
+        + (turf_n - 0.5) * 0.14 * close_detail * macro_in
+        + (blade_n - 0.5) * 0.08 * close_detail * macro_in
+    );
+
+    // Slope-based exposed cliff rock matching playable RA2 cliff faces seamlessly!
+    // Trigger earlier (`0.955 -> 0.80`) so elevated plateaus continuing off the map border
+    // carry real stratified dark-ochre/slate/basalt cliff walls instead of green stretched slopes!
+    let slope_rock = smoothstep(0.955, 0.78, base_n.y);
+    let cliff_strata = sin(world_pos.y * 8.5 + macro_n * 4.5 + clump_n * 2.2) * 0.14;
+    let cliff_vert = sky_fbm(vec2<f32>(p.x * 1.4 - p.y * 1.1, world_pos.y * 0.65));
+
+    if is_snow {
+        let snow_drift = (macro_n - 0.5) * 0.12 * macro_in;
+        let fresh_snow = clamp(ra2_tile + vec3<f32>(snow_drift * 0.80, snow_drift * 0.90, snow_drift), vec3<f32>(0.55), vec3<f32>(0.96));
+        let alpine_granite = vec3<f32>(0.34, 0.39, 0.46) * (0.74 + 0.44 * cliff_vert + cliff_strata);
+        let peak_frost = smoothstep(3.5, 8.5, rel_h) * 0.42;
+        albedo = mix(albedo, fresh_snow, 0.45 * far_biome_w);
+        albedo = mix(albedo, alpine_granite, slope_rock * 0.90);
+        albedo = mix(albedo, vec3<f32>(0.88, 0.93, 0.98), peak_frost * (1.0 - slope_rock * 0.70));
+    } else if is_desert {
+        let ripple = sin(dot(p, vec2<f32>(4.2, 2.8)) + clump_n * 3.0) * 0.06 * close_detail * macro_in;
+        let dune_band = sin(dot(p, vec2<f32>(0.18, 0.12)) + macro_n * 3.2) * 0.07 * mid_detail * macro_in;
+        albedo *= 1.0 + dune_band + ripple;
+        let sandstone = vec3<f32>(0.56, 0.36, 0.19) * (0.78 + 0.38 * cliff_vert + cliff_strata);
+        albedo = mix(albedo, sandstone, slope_rock * 0.92);
+    } else if is_urban {
+        // Orderly, map-faithful Urban Border Continuation (ZERO random fake road checkerboards!):
+        // - Concrete border -> directly extends clean weathered concrete (`ra2_tile` with subtle
+        //   concrete paving texture) outward for ~14..28 cells, then transitions smoothly into
+        //   suburban meadow grass, wooded hills & slate escarpments!
+        // - Real border roads (`road_w`) -> handled cleanly below: extend straight out for ~8..18
+        //   cells and naturally crumble/break off into concrete/gravel/grass!
+        let tile_lum = max(dot(ra2_tile, vec3<f32>(0.299, 0.587, 0.114)), 0.15);
+        let concrete_edge = dist_out + (macro_n - 0.5) * 14.0 + (clump_n - 0.5) * 6.0;
+        let concrete_belt = (1.0 - smoothstep(14.0, 34.0, concrete_edge)) * (1.0 - slope_rock);
+
+        // Subtle concrete expansion-joint slab weathering (keeps exact `ra2_tile` color, zero noisy grid)
+        let slab_f = fract(p * 0.25);
+        let seam = 1.0 - smoothstep(0.015, 0.040, min(min(slab_f.x, 1.0 - slab_f.x), min(slab_f.y, 1.0 - slab_f.y)));
+        let concrete_ext = ra2_tile * (0.95 + 0.10 * clump_n + (blade_n - 0.5) * 0.06 * close_detail)
+            * (1.0 - seam * 0.07 * close_detail);
+
+        // Countryside meadow grass, wooded hillsides & dark slate cliff escarpments beyond the concrete belt
+        let grass_tint = vec3<f32>(0.29, 0.43, 0.19) * clamp(tile_lum / 0.48, 0.72, 1.22);
+        let meadow_grass = grass_tint * (0.80 + 0.38 * turf_n + (blade_n - 0.5) * 0.14 * close_detail);
+        let wood_patch = smoothstep(0.46, 0.74, macro_n) * smoothstep(26.0, 56.0, dist_out) * (1.0 - slope_rock);
+        let deep_woods = vec3<f32>(0.16, 0.28, 0.12) * clamp(tile_lum / 0.48, 0.75, 1.18) * (0.80 + 0.34 * clump_n);
+        let dirt_soil = vec3<f32>(0.46, 0.41, 0.32) * (0.86 + 0.22 * clump_n);
+        var grass_country = mix(meadow_grass, dirt_soil, smoothstep(0.62, 0.84, clump_n) * 0.26);
+        grass_country = mix(grass_country, deep_woods, wood_patch * 0.56);
+
+        let slate_cliff = vec3<f32>(0.32, 0.33, 0.35) * (0.74 + 0.42 * cliff_vert + cliff_strata);
+        let blended_outer = mix(grass_country, concrete_ext, concrete_belt);
+        albedo = mix(albedo, blended_outer, smoothstep(1.0, 8.0, dist_out));
+        albedo = mix(albedo, slate_cliff, slope_rock * 0.92);
+    } else if is_lunar {
+        let regolith = ra2_tile * (0.84 + 0.32 * clump_n + (turf_n - 0.5) * 0.14 * close_detail);
+        let dark_basalt = ra2_tile * 0.42 * (0.76 + 0.40 * cliff_vert + cliff_strata);
+        let rim_dust = smoothstep(0.8, 3.5, rel_h) * 0.28;
+        albedo = mix(albedo, regolith, 0.55 * far_biome_w);
+        albedo = mix(albedo, dark_basalt, slope_rock * 0.90);
+        albedo = mix(albedo, clamp(ra2_tile * 1.34, vec3<f32>(0.0), vec3<f32>(0.90)), rim_dust);
+    } else {
+        // Temperate: locked to real RA2 grass near border, opening into lush sunlit meadows,
+        // deep pine/oak wooded ridges, and warm dark-ochre rock escarpments matching playable cliffs!
+        let hill_rich = smoothstep(5.0, 26.0, dist_out);
+        let forest_patch = smoothstep(0.44, 0.72, macro_n) * hill_rich * (1.0 - slope_rock);
+        let sunlit_meadow = ra2_tile * vec3<f32>(1.04, 1.02, 0.84) * (0.88 + 0.26 * turf_n);
+        let deep_woods = ra2_tile * vec3<f32>(0.44, 0.62, 0.38) * (0.78 + 0.36 * clump_n);
+        let warm_dirt = ra2_tile * vec3<f32>(1.14, 0.90, 0.66) * (0.84 + 0.26 * turf_n);
+        let dirt_w = smoothstep(0.62, 0.84, clump_n) * 0.30 * hill_rich * (1.0 - forest_patch);
+        let ochre_cliff = vec3<f32>(0.46, 0.30, 0.16) * (0.76 + 0.44 * cliff_vert + cliff_strata);
+        let high_peak = vec3<f32>(0.48, 0.50, 0.52) * (0.86 + 0.22 * clump_n);
+        albedo = mix(albedo, sunlit_meadow, 0.38 * hill_rich);
+        albedo = mix(albedo, warm_dirt, dirt_w);
+        albedo = mix(albedo, deep_woods, forest_patch * 0.62);
+        albedo = mix(albedo, ochre_cliff, slope_rock * 0.92);
+        albedo = mix(albedo, high_peak, smoothstep(5.0, 9.0, rel_h) * 0.42);
+    }
+    // Subtle ultra-short (0..3 cell) weathered roadside gravel/dust shoulder transition right at
+    // the map edge (NEVER shoots long dark slate-blue streaks sideways across grass or plazas!).
+    if road_w > 0.10 && !is_lunar && dist_out < 4.5 {
+        let shoulder_fade = (1.0 - smoothstep(0.6, 3.2 + (clump_n - 0.5) * 1.4, dist_out))
+            * smoothstep(0.32, 0.72, road_w)
+            * (1.0 - slope_rock);
+        let warm_gravel = mix(ra2_tile, vec3<f32>(0.50, 0.48, 0.43) * (0.86 + 0.24 * turf_n), 0.55);
+        albedo = mix(albedo, warm_gravel, shoulder_fade * 0.65);
+    }
+    albedo = clamp(albedo, vec3<f32>(0.04), vec3<f32>(0.96));
+
+    // Combine real 3D mesh normal with exact playable-ground micro-relief up close & macro hill detail afar
+    let eps_m = 0.70;
+    let h0 = sky_fbm(p * 0.11 + vec2<f32>(3.1, -5.7));
+    let hx = sky_fbm((p + vec2<f32>(eps_m, 0.0)) * 0.11 + vec2<f32>(3.1, -5.7));
+    let hz = sky_fbm((p + vec2<f32>(0.0, eps_m)) * 0.11 + vec2<f32>(3.1, -5.7));
+    let eps_f = 0.085;
+    let f0 = sky_fbm(p * 2.55 + vec2<f32>(1.7, 2.3));
+    let fx = sky_fbm((p + vec2<f32>(eps_f, 0.0)) * 2.55 + vec2<f32>(1.7, 2.3));
+    let fz = sky_fbm((p + vec2<f32>(0.0, eps_f)) * 2.55 + vec2<f32>(1.7, 2.3));
+    let bump_m = select(0.32, 0.18, is_urban) * (0.35 + 0.65 * mid_detail) * macro_in;
+    let bump_f = 0.11 * close_detail;
+    let n = normalize(base_n + vec3<f32>(
+        (h0 - hx) * bump_m / eps_m + (f0 - fx) * bump_f / eps_f,
+        0.0,
+        (h0 - hz) * bump_m / eps_m + (f0 - fz) * bump_f / eps_f,
+    ));
+
+    if mc_on {
+        return mc_relight(albedo, world_pos, n, 0.0, 0.05 + slope_rock * 0.04, 24.0, true, 2u);
+    }
+    return shade_surface_style(albedo, n, cam.params.x, cam.params.y, true);
+}
+
+fn fs_outer_terrain(in: TerrainVertexOut) -> vec4<f32> {
+    let world_pos = vec3<f32>(in.world_xz.x, in.world_y, in.world_xz.y);
+    let water_raw = max(in.uv.x, 0.0);
+    let road_w = clamp(-in.uv.x, 0.0, 1.0);
+    // Centered cleanly around 0.50 so the outer coastline aligns to the EXACT pixel of playable shoreline!
+    let water_w = smoothstep(0.36, 0.64, water_raw);
+    let rel_h = in.uv.y;
+    let dist_out = in.water.y;
+    // Unpack exact continuous distance-to-shore from `water.x = -1.0 - shore_dist`!
+    let shore_dist = max(-1.0 - in.water.x, 0.0);
+    // In planar water reflection pass, clip outer water, below-waterline geometry, AND terrain
+    // backfaces (e.g. undersides of elevated flat plateaus viewed from the mirrored underground camera!).
+    if cam.water_params.y > 0.5 {
+        let mir_eye = vec3<f32>(cam.water_eye.x, 2.0 * cam.water_params.x - cam.water_eye.y, cam.water_eye.z);
+        if water_w > 0.55 || in.world_y < cam.water_params.x + 0.015 || dot(normalize(in.normal), mir_eye - world_pos) <= 0.02 {
+            discard;
+        }
+    }
+    let mc_on = cam.mc_fx.w > 0.5;
+    let base_n = normalize(in.normal);
+    let to_pos = world_pos - cam.water_eye.xyz;
+    let dist_eye = max(length(to_pos), 0.001);
+    let ray = to_pos / dist_eye;
+    let horiz_ray = normalize(vec3<f32>(ray.x, max(abs(ray.y) * 0.08, 0.018), ray.z));
+    let horiz_sky = select(
+        sky_radiance(horiz_ray),
+        mc_sky_radiance_ex(horiz_ray, 2),
+        mc_on,
+    );
+
+    var land_col = vec3<f32>(0.0);
+    if water_w < 0.995 {
+        land_col = outer_terrain_land_3d(world_pos, base_n, dist_out, rel_h, road_w, in.tint, in.fallback_uv, mc_on);
+        // Natural sandy/pebble beach shore rim wherever outer terrain meets ocean water
+        let shore_band = smoothstep(0.04, 0.28, water_raw) * (1.0 - smoothstep(0.45, 0.80, water_raw)) * smoothstep(2.0, 12.0, dist_out);
+        if shore_band > 0.01 && cam.sky_params.w != 4.0 {
+            let beach_tone = select(vec3<f32>(0.68, 0.61, 0.45), vec3<f32>(0.76, 0.82, 0.88), cam.sky_params.w == 1.0);
+            let beach_lit = select(
+                shade_surface_style(beach_tone, base_n, cam.params.x, cam.params.y, true),
+                mc_relight(beach_tone, world_pos, base_n, 0.0, 0.08, 32.0, true, 2u),
+                mc_on,
+            );
+            land_col = mix(land_col, beach_lit, shore_band * 0.72);
+        }
+    }
+    var ocean_col = vec3<f32>(0.0);
+    if water_w > 0.005 {
+        if mc_on {
+            ocean_col = mc_water_surface_core(world_pos, shore_dist, vec3<f32>(1.0), false, vec3<f32>(0.0), 0.0).color;
+        } else {
+            ocean_col = water_surface(world_pos, shore_dist, vec3<f32>(1.0), vec3<f32>(0.0)).color;
+        }
+    }
+    var col = mix(land_col, ocean_col, water_w);
+    let is_lunar = cam.sky_params.w == 4.0;
+    if !is_lunar {
+        col = mc_aerial_fog(world_pos, col);
+        // Smoothly dissolve the outermost rim into horizon haze
+        let far_fade = smoothstep(98.0, 175.0, dist_out);
+        col = mix(col, horiz_sky, far_fade);
+    } else {
+        // Lunar vacuum: zero atmospheric blue haze — distant basalt crater rim fades into black space!
+        let far_fade = smoothstep(125.0, 178.0, dist_out);
+        col = mix(col, vec3<f32>(0.008, 0.010, 0.016), far_fade);
+    }
+    return vec4<f32>(out_scene_rgb(col), 1.0);
+}
+
 @fragment
 fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     // Evaluate screen-space UV & world derivatives BEFORE any non-uniform discard or branch!
@@ -2109,14 +2551,25 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     let world_pos_pre = vec3<f32>(in.world_xz.x, in.world_y, in.world_xz.y);
     let wp_dx = dpdx(world_pos_pre);
     let wp_dy = dpdy(world_pos_pre);
+    if in.water.x < -0.5 {
+        return fs_outer_terrain(in);
+    }
     let is_water = in.water.x > 0.5
         && (in.water.x < 1.5 || (in.world_y <= cam.water_params.x + 0.035 && shore_water(tex)));
-    // Clip underwater & water-plane terrain during the planar reflection pass so only
-    // elevated cliffs, hills, and riverbanks reflect into the water mirror.
-    if cam.water_params.y > 0.5 && (is_water || in.world_y < cam.water_params.x + 0.015) {
-        discard;
+    // Clip underwater, water-plane, AND back-facing elevated plateau tops during the planar
+    // reflection pass! Because terrain uses `cull_mode: None`, without this mirrored-eye backface
+    // test flat horizontal snow/grass plateaus above a cliff render their sunlit undersides into
+    // `water_mirror`, creating a fake bright stepped staircase sheet extending cells into the sea.
+    if cam.water_params.y > 0.5 {
+        let mir_eye = vec3<f32>(cam.water_eye.x, 2.0 * cam.water_params.x - cam.water_eye.y, cam.water_eye.z);
+        if is_water || in.world_y < cam.water_params.x + 0.015 || dot(normalize(in.normal), mir_eye - world_pos_pre) <= 0.02 {
+            discard;
+        }
     }
-    let relief_str = select(0.0, cam.mc_wonders.w, cam.mc_fx.w > 0.5);
+    let in_refl_pass = cam.water_params.y > 0.5;
+    let q_tier_t = mc_quality_tier();
+    // Skip expensive micro-relief & 8-step cliff POM inside the rippling 1024x576 planar water mirror!
+    let relief_str = select(0.0, cam.mc_wonders.w, cam.mc_fx.w > 0.5 && !in_refl_pass);
     let is_key_blue = tex.r < 0.14 && tex.g < 0.16 && tex.b > 0.25 && tex.b > (tex.g * 2.1 + 0.12);
     var rgb = tex.rgb;
     if tex.a < 0.96 || is_key_blue {
@@ -2179,7 +2632,7 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
     // Crisp HD World-Space Procedural Normal Mapping + Tri-Planar Rock Cliff Relief
     // Replaces flat/stretched low-res TMP ground & cliff slopes with crisp physical 3D normals + crevice AO!
     let dist_eye_t = length(cam.water_eye.xyz - world_pos);
-    let hd_fade = (1.0 - smoothstep(14.0, 46.0, dist_eye_t)) * select(0.0, 1.0, cam.mc_fx.w > 0.5);
+    let hd_fade = (1.0 - smoothstep(14.0, 46.0, dist_eye_t)) * select(0.0, 1.0, cam.mc_fx.w > 0.5 && !in_refl_pass);
     var terrain_spec = 0.05;
     var terrain_shininess = 24.0;
     if hd_fade > 0.01 && !is_water {
@@ -2244,11 +2697,12 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
             var hit_uv = in.uv;
             var hit_p = world_pos;
 
-            if pom_fade > 0.05 {
-                let num_steps = 8;
+            if pom_fade > 0.05 && q_tier_t >= 1u {
+                let num_steps = select(select(4, 6, q_tier_t == 2u), 8, q_tier_t >= 3u);
                 let d_layer = 1.0 / f32(num_steps);
                 let d_tb = step_tb * d_layer;
-                for (var si = 0; si < num_steps; si = si + 1) {
+                for (var si = 0; si < 8; si = si + 1) {
+                    if si >= num_steps { break; }
                     let s_uv = in.uv - clamp(uv_per_t * cur_tb.x + uv_per_b * cur_tb.y, vec2<f32>(-0.0055), vec2<f32>(0.0055));
                     let s_p = world_pos - c_tan * cur_tb.x - c_bitan * cur_tb.y;
                     let s_rgb = mc_safe_terrain_sample(s_uv, rgb);
@@ -2320,7 +2774,7 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
             var pom_shadow = 1.0;
             let sun_w = normalize(cam.sun_dir.xyz);
             let s_n = dot(sun_w, base_n);
-            if pom_fade > 0.08 && s_n > 0.08 {
+            if pom_fade > 0.08 && s_n > 0.08 && q_tier_t >= 2u {
                 let s_t = dot(sun_w, c_tan);
                 let s_b = dot(sun_w, c_bitan);
                 let s_step = vec2<f32>(s_t, s_b) * (0.042 / max(s_n, 0.38));
@@ -2440,7 +2894,7 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
             let wet_sheen = pow(max(dot(n, wet_h), 0.0), 64.0) * wet * 0.18;
             ground += cam.mc_light_col.rgb * wet_sheen;
 
-            if puddle > 0.01 {
+            if puddle > 0.01 && q_tier_t >= 1u {
                 let d_eye = length(cam.water_eye.xyz - world_pos);
                 let det = 1.0 - smoothstep(10.0, 48.0, d_eye);
                 var rip = mc_raindrop_ripple(in.world_xz, cam.sky_params.x, wet, det) * 0.18;
@@ -2451,7 +2905,12 @@ fn fs_terrain(in: TerrainVertexOut) -> @location(0) vec4<f32> {
                 }
                 let pn = normalize(vec3<f32>(-rip.x, 1.0, -rip.y));
                 let refl_ray = reflect(-eye_dir, pn);
-                var env_refl = mc_sky_radiance_ex(vec3<f32>(refl_ray.x, max(refl_ray.y, 0.03), refl_ray.z), 6);
+                // Fast analytical sky + overcast/cloud-deck tint (avoids full 6-step volumetric cloud
+                // raymarch per ground pixel in Storm Rain, saving ~5-6 ms/frame with virtually identical puddles!)
+                var env_refl = mc_sky_radiance_ex(vec3<f32>(refl_ray.x, max(refl_ray.y, 0.03), refl_ray.z), 0);
+                let cloud_n = mc_pack_cloud_fast(refl_ray.xz * 1.45 + vec2<f32>(cam.sky_params.x * 0.03, 0.0));
+                let overcast_col = mix(vec3<f32>(0.10, 0.14, 0.22), vec3<f32>(0.36, 0.42, 0.52), cam.mc_sky.y);
+                env_refl = mix(env_refl, overcast_col * (0.85 + 0.30 * cloud_n), clamp(wet * 0.72, 0.0, 0.78));
                 // Real planar building/unit/fireball water reflection inside flat low-ground rain puddles!
                 if cam.water_params.w > 0.5 && abs(in.world_y - cam.water_params.x) < 0.38 {
                     let p_clip = cam.view_proj * vec4<f32>(world_pos, 1.0);
@@ -2657,9 +3116,39 @@ fn fs_voxel(in: VoxelVertexOut) -> @location(0) vec4<f32> {
 
     // Clean first-person roof/hatch cutout (slice_params.w ~= 3.0),
     // waterline clip for swimming / wading units (slice_params.w ~= 2.0),
+    // dedicated Superweapon excited orb materials (slice_params.w < -15.0):
+    //   -20.0 = Iron Curtain molten crimson-red sphere
+    //   -21.0 = Weather Control ionized yellow-green excited spheres
     // full-coverage Tesla Reactor (NAPOWR) glowing central sphere (slice_params.w < -5.0), and
     // holographic / welding scanline construction & selling slice (w ~= +/-1.0)
-    if in.slice_params.w < -5.0 {
+    if in.slice_params.w < -15.0 {
+        let charge = clamp(in.slice_params.x, 0.0, 1.0);
+        if charge > 0.01 && !team_pixel {
+            let eye_v = normalize(cam.water_eye.xyz - in.world_pos);
+            let fres = pow(1.0 - clamp(abs(dot(n, eye_v)), 0.0, 1.0), 1.85);
+            let t_sw = cam.sky_params.x;
+            let sw1 = sky_fbm(in.world_pos.xz * 4.2 + vec2<f32>(t_sw * 0.9, in.world_pos.y * 3.1 - t_sw * 1.4));
+            let sw2 = sky_fbm(in.world_pos.xy * 5.8 - vec2<f32>(t_sw * 1.3, in.world_pos.z * 3.8));
+            let hdr_mul = select(1.12, 1.55, cam.mc_fx.w > 0.5);
+            if in.slice_params.w > -20.5 {
+                // Iron Curtain (NAIRON) glowing molten crimson-red orb!
+                let pulse = 0.88 + 0.12 * sin(t_sw * 5.2 + in.world_pos.y * 4.5);
+                let veins = smoothstep(0.42, 0.78, sw1 * 0.6 + sw2 * 0.4);
+                let base_red = mix(vec3<f32>(0.76, 0.025, 0.018), vec3<f32>(1.00, 0.14, 0.06), veins);
+                let hot_rim = vec3<f32>(1.00, 0.62, 0.46) * (fres * 0.72 + veins * 0.25);
+                let orb_col = (base_red + hot_rim) * pulse * hdr_mul;
+                lit = mix(lit, orb_col, clamp(charge * 0.94, 0.0, 0.96));
+            } else {
+                // Weather Control Device (GAWEAT) ionized cyan-green (青绿) excited spheres!
+                let pulse = 0.86 + 0.14 * sin(t_sw * 7.8 + in.world_pos.x * 3.5 + in.world_pos.z * 3.5);
+                let crackle = smoothstep(0.50, 0.84, sw2);
+                let base_cg = mix(vec3<f32>(0.07, 0.86, 0.44), vec3<f32>(0.30, 1.00, 0.62), clamp(sw1 * 0.72 + 0.28, 0.0, 1.0));
+                let spark_rim = vec3<f32>(0.72, 1.00, 0.90) * (fres * 0.68 + crackle * 0.56);
+                let orb_col = (base_cg + spark_rim) * pulse * hdr_mul;
+                lit = mix(lit, orb_col, clamp(charge * 0.94, 0.0, 0.96));
+            }
+        }
+    } else if in.slice_params.w < -5.0 {
         // Full 360-degree uniform electric-cyan glow over the ENTIRE central sphere of NAPOWR
         // (covers both bright and dark baked voxel faces seamlessly so there are ZERO white/black patches!).
         let sp_ctr = in.slice_params.xyz;

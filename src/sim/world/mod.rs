@@ -802,7 +802,7 @@ struct FpsSalvo {
     #[serde(with = "glam_vec3_serde")]
     center: glam::Vec3,
     facing: u16,
-    rounds: [FpsBullet; 2],
+    rounds: Vec<FpsBullet>,
 }
 
 impl FpsBullet {
@@ -2342,7 +2342,7 @@ impl Simulation {
         let Some(viewer_house) = viewer.or_else(|| self.fps_viewer_house_id()) else {
             return false;
         };
-        if viewer_house == owner {
+        if viewer_house == owner || self.control_projection().can_order(owner) {
             return true;
         }
         let Some(owner_house) = self.houses.get(&owner) else {
@@ -5848,19 +5848,38 @@ impl Simulation {
             age_ticks: 0,
             proximity_fuse: homing_spec.map_or(0.0, |spec| spec.proximity_fuse),
         };
-        // Both Boomer tubes fire once per trigger at every rank. Only the
-        // elite empty IFV gets a second pair. CruiseLauncher uses its own pool.
+        // Authentic multi-barrel & `Burst=` volley firing:
+        // - Boomer twin torpedo tubes & IFV twin missile rack fire side-by-side pairs
+        //   (Elite IFV Burst=4 adds a 2-tick follow-up pair).
+        // - Apocalypse Tank (`APOC`: 120mmx Burst=2, Elite 120mmxE Burst=4, MammothTusk Burst=2)
+        //   fires twin side-by-side barrels simultaneously (and schedules a 2nd twin pair at
+        //   3 ticks when Elite Burst=4!).
+        // - All other non-ammo-limited weapons with `Burst >= 2` (e.g. Elite Destroyer `155mmE`
+        //   Burst=2, Aegis `Medusa` Burst=2/4, Tanya `DoublePistols` Burst=2, SEAL `MP5` Burst=2,
+        //   and modded Burst weapons) fire their full `Burst` count as rapid follow-up salvos.
         let ifv_rack = raw_type_upper == "FV" && homing_shot;
-        let paired = boomer || ifv_rack;
-        let burst = weapon.map_or(1, |w| w.burst);
+        let apoc_twin = raw_type_upper == "APOC";
+        let paired = boomer || ifv_rack || apoc_twin;
+        let ammo_limited = obj.is_some_and(|o| o.ammo > 0);
+        let burst = if ammo_limited {
+            1
+        } else {
+            weapon.map_or(1, |w| w.burst.clamp(1, 8))
+        };
         if paired && burst >= 2 {
             let tip = glam::Vec3::from_array(bullet_origin);
             let other = paired_port.map(glam::Vec3::from_array)
                 .filter(|p| p.is_finite() && (p.x - tip.x).hypot(p.z - tip.z) > 0.001)
                 .unwrap_or_else(|| {
-                    // Stock center spacing for callers without a rendered secondary point.
+                    // Stock twin-barrel / rack lateral spacing when caller has no 2nd port.
                     let right = glam::Vec3::new(-dir[2], 0.0, dir[0]).normalize_or(glam::Vec3::Z);
-                    let span = if is_torpedo { -18.4 } else { 11.6 };
+                    let span = if is_torpedo {
+                        -18.4
+                    } else if apoc_twin {
+                        14.0
+                    } else {
+                        11.6
+                    };
                     tip + right * (span / (30.0 * std::f32::consts::SQRT_2))
                 });
             let mut secondary = primary.clone();
@@ -5873,33 +5892,75 @@ impl Simulation {
             secondary.pos = secondary.start_pos;
             let aim = target_id.and_then(|id| self.fps_guidance_point(id, rules))
                 .unwrap_or(resolved_aim.1);
-            for round in [&mut primary, &mut secondary] {
-                let mut offset = glam::Vec3::from_array(aim) - glam::Vec3::from_array(round.pos);
-                if is_torpedo {
-                    offset.y = 0.0;
+            if boomer || ifv_rack {
+                for round in [&mut primary, &mut secondary] {
+                    let mut offset = glam::Vec3::from_array(aim) - glam::Vec3::from_array(round.pos);
+                    if is_torpedo {
+                        offset.y = 0.0;
+                    }
+                    let normal = offset.normalize_or(glam::Vec3::from_array(dir));
+                    let speed = if is_torpedo { 1.15 } else { missile_speed };
+                    let flare = if is_torpedo { 0.0 } else { vel[1] - dir[1] * missile_speed };
+                    let launch = normal * speed + glam::Vec3::Y * flare;
+                    round.vel = launch.to_array();
+                    round.target_pos = Some(aim);
+                    if !is_torpedo {
+                        round.cruise_speed = launch.length();
+                    }
                 }
-                let normal = offset.normalize_or(glam::Vec3::from_array(dir));
-                let speed = if is_torpedo { 1.15 } else { missile_speed };
-                let flare = if is_torpedo { 0.0 } else { vel[1] - dir[1] * missile_speed };
-                let launch = normal * speed + glam::Vec3::Y * flare;
-                round.vel = launch.to_array();
-                round.target_pos = Some(aim);
-                if !is_torpedo {
-                    round.cruise_speed = launch.length();
+            } else {
+                // Twin-barrel tank cannon (APOC): preserve ballistic arc (vel.y / gravity)
+                // while converging horizontal aim from both left & right barrels cleanly onto `aim`.
+                let horiz_speed = primary.vel[0].hypot(primary.vel[2]).max(0.25);
+                for round in [&mut primary, &mut secondary] {
+                    let dx = aim[0] - round.pos[0];
+                    let dz = aim[2] - round.pos[2];
+                    let h = dx.hypot(dz);
+                    if h > 0.05 {
+                        round.vel[0] = (dx / h) * horiz_speed;
+                        round.vel[2] = (dz / h) * horiz_speed;
+                    }
+                    round.target_pos = Some(aim);
                 }
             }
-            if ifv_rack && gunner_slot <= 0 && burst >= 4
-                && vet_rank == crate::sim::combat::veterancy::VeterancyRank::Elite
+            let extra_pairs = (burst.saturating_sub(2)) / 2;
+            let allow_extra_pairs = if ifv_rack {
+                gunner_slot <= 0 && vet_rank == crate::sim::combat::veterancy::VeterancyRank::Elite
+            } else {
+                !boomer
+            };
+            if allow_extra_pairs
+                && extra_pairs > 0
                 && let Some((center, facing)) = self.fps_rack_pose(&primary)
             {
-                self.fps_salvos.push(FpsSalvo {
-                    delay: 2,
-                    center,
-                    facing,
-                    rounds: [primary.clone(), secondary.clone()],
-                });
+                let step_delay: u8 = if ifv_rack { 2 } else { 3 };
+                for pair_idx in 1..=extra_pairs {
+                    self.fps_salvos.push(FpsSalvo {
+                        delay: (pair_idx as u8).saturating_mul(step_delay),
+                        center,
+                        facing,
+                        rounds: vec![primary.clone(), secondary.clone()],
+                    });
+                }
             }
             self.fps_bullets.extend([primary, secondary]);
+        } else if burst >= 2 {
+            // Single-barrel / infantry / ship multi-burst weapons (e.g. Elite Destroyer `155mmE`
+            // Burst=2, Aegis `Medusa` Burst=2/4, Tanya `DoublePistols` Burst=2, SEAL `MP5` Burst=2).
+            if let Some((center, facing)) = self.fps_rack_pose(&primary) {
+                let step_delay: u8 = if is_beam || !is_explosive { 2 } else { 3 };
+                for k in 1..burst {
+                    let mut follow = primary.clone();
+                    follow.launch_port = primary.launch_port.map(|_| (k & 1) as u8);
+                    self.fps_salvos.push(FpsSalvo {
+                        delay: (k as u8).saturating_mul(step_delay),
+                        center,
+                        facing,
+                        rounds: vec![follow],
+                    });
+                }
+            }
+            self.fps_bullets.push(primary);
         } else {
             self.fps_bullets.push(primary);
         }
@@ -7578,7 +7639,11 @@ impl Simulation {
         {
             return None;
         }
-        if hull.current_weapon_number() > 0 {
+        let is_ifv = self
+            .interner
+            .resolve(hull.type_ref())
+            .eq_ignore_ascii_case("FV");
+        if is_ifv && hull.current_weapon_number() > 0 {
             return None;
         }
         let frame = self.session.binary_frame();
@@ -7598,7 +7663,9 @@ impl Simulation {
         }
         while let Some(i) = self.fps_salvos.iter().position(|s| s.delay == 0) {
             let salvo = self.fps_salvos.remove(i);
-            let shot = &salvo.rounds[0];
+            let Some(shot) = salvo.rounds.first() else {
+                continue;
+            };
             let Some((center, facing)) = self.fps_rack_pose(shot) else { continue };
             let delta = facing.wrapping_sub(salvo.facing) as i16;
             let turn = glam::Quat::from_rotation_y(-(delta as f32) * std::f32::consts::TAU / 65536.0);
@@ -7610,7 +7677,15 @@ impl Simulation {
                 if let Some(point) = live.or(round.target_pos) {
                     let offset = glam::Vec3::from_array(point) - glam::Vec3::from_array(round.pos);
                     let old = glam::Vec3::from_array(round.vel);
-                    if let Some(direction) = offset.try_normalize() {
+                    if round.gravity > 0.0 {
+                        // Preserve ballistic arc height (old.y) while keeping horizontal aim converged.
+                        let horiz_speed = old.x.hypot(old.z);
+                        let h = offset.x.hypot(offset.z);
+                        if h > 0.05 && horiz_speed > 0.01 {
+                            round.vel[0] = (offset.x / h) * horiz_speed;
+                            round.vel[2] = (offset.z / h) * horiz_speed;
+                        }
+                    } else if let Some(direction) = offset.try_normalize() {
                         round.vel = (direction * old.length()).to_array();
                     }
                     round.target_pos = Some(point);

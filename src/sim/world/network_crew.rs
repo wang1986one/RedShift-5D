@@ -1075,6 +1075,22 @@ impl Simulation {
         }
     }
 
+    /// Whether a crew source on `seat_owner` is authorized to possess/drive a unit
+    /// owned by `unit_owner` (either its own primary house or a campaign-delegated
+    /// `PlayerControl=yes` house such as `Germans`/`Alliance` in stock missions).
+    pub(crate) fn crew_controls_unit_house(
+        &self,
+        source: i8,
+        seat_owner: InternedId,
+        unit_owner: InternedId,
+    ) -> bool {
+        if unit_owner == seat_owner {
+            return true;
+        }
+        self.control_scope_for_source(source, unit_owner)
+            .permits(crate::sim::control_authority::CommandCapability::Tactical)
+    }
+
     pub(super) fn prune_network_possessions(&mut self) {
         // Rebase only on shared timing transitions, never on local render FPS.
         let hz = self.crew_clock_hz();
@@ -1096,7 +1112,9 @@ impl Simulation {
             let owner = self.crew.seats[&source].owner;
             if !self.crew_alive(owner)
                 || !self.substrate.entities.get(id).is_some_and(|e| {
-                    e.owner() == owner && e.is_live_on_map() && !e.death.is_dying()
+                    self.crew_controls_unit_house(source, owner, e.owner())
+                        && e.is_live_on_map()
+                        && !e.death.is_dying()
                 })
             {
                 expired.push(source);
@@ -1131,7 +1149,7 @@ impl Simulation {
                 } else {
                     true
                 };
-                unit.owner() == seat.owner
+                self.crew_controls_unit_house(source, seat.owner, unit.owner())
                     && category_ok
                     && unit.is_live_on_map()
                     && !unit.death.is_dying()
@@ -2170,5 +2188,78 @@ mod tests {
             .map(|(s, _)| s)
             .collect();
         assert!(sources.contains(&s1) && sources.contains(&s2));
+    }
+
+    #[test]
+    fn campaign_delegated_player_control_house_units_can_be_ordered_and_possessed() {
+        use crate::sim::command::{MID_JOIN_ROLE_UNITS_ONLY, MidJoinRecord};
+        use crate::sim::control_authority::{ControlGrant, ControlGrantLevel};
+
+        // Mirrors RA2 Allied Mission 2 (`ALL02S.MAP`): primary house is `Americans`, while
+        // Tanya & Rocketeers belong to secondary `PlayerControl=yes` house `Germans`.
+        let (mut sim, rules, registry) = crate::sim::world::entry_test_fixture::fixture_with_rules(
+            "[VehicleTypes]\n0=MTNK\n\
+             [MTNK]\nStrength=300\nSpeed=5\nROT=6\nTurret=yes\nSpeedType=Track\nMovementZone=Normal\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n",
+        );
+        let americans = sim.interner.intern("Americans");
+        let germans = sim.interner.intern("Germans");
+        let mut h_us = HouseState::new(americans, 0, None, true, 5000, 10);
+        h_us.set_player_control_for_test(true);
+        let mut h_de = HouseState::new(germans, 1, None, false, 0, 10);
+        h_de.set_player_control_for_test(true);
+        sim.houses.register(h_us);
+        sim.houses.register(h_de);
+        sim.session
+            .set_game_mode(crate::sim::scenario_session::ScenarioGameMode::Wol);
+        sim.session.game_options_mut_for_test().short_game = false;
+        sim.session.install_current_house(Some(americans));
+        sim.session.install_shared_house_sources(vec![0, 0], Some(0));
+        sim.session.install_network_timing(10);
+        sim.session
+            .install_network_command_timing(0, std::num::NonZeroU8::new(1).unwrap(), [0]);
+        sim.install_control_grants(vec![
+            ControlGrant { source: 0, house: 1, level: ControlGrantLevel::FullControl },
+            ControlGrant { source: 1, house: 1, level: ControlGrantLevel::FullControl },
+        ])
+        .unwrap();
+        sim.install_campaign_crew(
+            americans,
+            &[false, true],
+            None,
+            CoopOptions { switch_seconds: 0, ..CoopOptions::default() },
+        );
+
+        let tank_us = sim.spawn_object("MTNK", americans, 10, 10, 0, &rules).unwrap();
+        let tanya_de = sim.spawn_object("MTNK", germans, 12, 10, 0, &rules).unwrap();
+
+        // 1. RTS player (source 0) can select & order secondary `Germans` units!
+        assert!(sim.control_projection().can_order(germans));
+        assert!(sim.control_projection().can_select(germans));
+        assert!(sim.local_techno_controllable(tanya_de, &rules));
+
+        // 2. FPS pilot (source 1) can inspect, possess & drive `Germans` unit without pruning!
+        assert!(sim.network_pilot_candidate(1, tanya_de));
+        assert!(sim.apply_network_possession(1, americans, Some(tanya_de)));
+        sim.prune_network_possessions();
+        assert_eq!(sim.network_pilot_actor(1), Some(tanya_de));
+
+        // 3. Mid-join FPS pilot (source 2) inherits UnitsOnly delegated control over `Germans`!
+        let s2 = MidJoinRecord::sim_sender_for_relay_source(2).unwrap();
+        let join2 = MidJoinRecord {
+            source: s2,
+            frame: 0,
+            target_house: 0x80,
+            role: MID_JOIN_ROLE_UNITS_ONLY,
+        }
+        .encode()
+        .unwrap();
+        sim.admit_native_command_record(join2);
+        sim.advance_tick(&[], Some(&rules), None, Some(&registry), 15);
+        assert!(sim.network_pilot_candidate(s2, tank_us));
+        sim.release_pilot(1, false);
+        assert!(sim.network_pilot_candidate(s2, tanya_de));
+        assert!(sim.apply_network_possession(s2, americans, Some(tanya_de)));
+        sim.prune_network_possessions();
+        assert_eq!(sim.network_pilot_actor(s2), Some(tanya_de));
     }
 }

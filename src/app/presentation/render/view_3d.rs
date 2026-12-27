@@ -965,7 +965,7 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
     let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() else {
         return;
     };
-    world_3d.invalidate_map_cache();
+    world_3d.release_map_gpu_resources(&state.renderer.gpu.device);
     world_3d.poll_unit_calibrations(wall_clock_secs());
 
     let device = &state.renderer.gpu.device;
@@ -1012,6 +1012,9 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
             let cat = entity.category();
             let structure = cat == EntityCategory::Structure;
             if rules.object(raw_type).is_some_and(|o| o.invisible || (structure && o.invisible_in_game)) {
+                continue;
+            }
+            if world_3d.prewarm_vram_budget_reached() {
                 continue;
             }
             if cat == EntityCategory::Infantry {
@@ -1086,7 +1089,7 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
         // Pre-warm unique map terrain tree models (numbered snow/temperate VXLs)
         // so switching into 3D never stalls loading 10-25 tree models from disk.
         for obj in rt.simulation.terrain_objects().objects().values() {
-            if !obj.is_live() {
+            if !obj.is_live() || world_3d.prewarm_vram_budget_reached() {
                 continue;
             }
             let upper_id = interner.resolve(obj.type_ref()).to_ascii_uppercase();
@@ -1106,6 +1109,7 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
         }
     }
     world_3d.begin_3d_frame();
+    let static_vxl_mb = world_3d.static_vxl_vram_bytes() as f64 / (1024.0 * 1024.0);
     // Pre-allocate the FPS 2D PiP offscreen render target so first FPS toggle has zero GPU alloc stall.
     let rw = state.render_width().max(1);
     let rh = state.render_height().max(1);
@@ -1118,11 +1122,12 @@ pub(crate) fn prewarm_3d_scene_for_match(state: &mut AppState) {
     );
     pip.invalidate();
     log::info!(
-        "Pre-warmed 3D scene for match in {:.1} ms ({} unit/building types, {} tree types, {} meshes)",
+        "Pre-warmed 3D scene for match in {:.1} ms ({} unit/building types, {} tree types, {} meshes, static_vxl={:.1} MiB)",
         t0.elapsed().as_secs_f64() * 1000.0,
         warmed_types.len(),
         warmed_trees.len(),
         warmed_meshes,
+        static_vxl_mb,
     );
 }
 
@@ -3606,9 +3611,37 @@ fn classify_surface_impact(
                             _ => {}
                         }
                     }
-                } else if let Some((mut limbs, model_h, _frame_cnt)) =
-                    world_3d.custom_vxl_limbs_at_frame(device, &upper_id, pose_frame)
-                {
+                } else if let Some((active_custom_key, mut limbs, model_h, _frame_cnt)) = {
+                    // Genetic Mutator (`YAGNTC`) & Psychic Dominator (`YAPPET`/`YAPPPT`):
+                    // use closed/retracted `*_IDLE` model when uncharged/offline,
+                    // and extend/open into the ready model during the 1-minute countdown & ready state!
+                    let idle_variant = match upper_id.as_str() {
+                        "YAGNTC" => Some("YAGNTC_IDLE"),
+                        "YAPPET" | "YAPPPT" => Some("YAPPET_IDLE"),
+                        _ => None,
+                    };
+                    let sw_pre_charged = cat == EntityCategory::Structure
+                        && idle_variant.is_some()
+                        && building_powered_active
+                        && !entity.in_construction_bstate()
+                        && !entity.building_down()
+                        && entity
+                            .hud
+                            .super_charges()
+                            .iter()
+                            .any(|line| line.ready_kind.is_some() || line.left <= 900);
+                    if let Some(idle_key) = idle_variant
+                        && !sw_pre_charged
+                        && let Some((l, h, c)) =
+                            world_3d.custom_vxl_limbs_at_frame(device, idle_key, pose_frame)
+                    {
+                        Some((idle_key, l, h, c))
+                    } else {
+                        world_3d
+                            .custom_vxl_limbs_at_frame(device, &upper_id, pose_frame)
+                            .map(|(l, h, c)| (upper_id.as_str(), l, h, c))
+                    }
+                } {
                     slice_params[2] = entity_world_y + model_h;
                     base_model_h = model_h;
                     let has_integrated_turret_custom = matches!(
@@ -3627,8 +3660,11 @@ fn classify_surface_impact(
                                 (vxl_raster::voxel_facing_step_u16(entity.pose.turret) & 31) as u8;
                             voxel_body_facing(tstep)
                         } else if upper_id == "GACNST" {
-                            Mat4::from_rotation_z(-2.0_f32.to_radians())
-                        } else if upper_id == "NAMISL" {
+                        // Match original RA2 `GACNST.shp` isometric orientation: twin fins top-back,
+                        // curved hangar bays front-right, crane left, paved tracks front-left!
+                        Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)
+                    } else if upper_id == "NAMISL" && limbs.len() != 3 {
+                            // Legacy 50x50x96 NAMISL needed +90 deg Z; new HD 144x144x115 NAMISL (3 limbs) is pre-aligned!
                             Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)
                         } else if upper_id == "NATBNK" {
                             // `NATBNK.vxl` was authored with a ~3.4 deg diagonal tilt
@@ -4023,9 +4059,9 @@ fn classify_surface_impact(
                             "GACSPH" | "GAWEAT" | "NAIRON" | "NAMISL" => {
                                 let col = match upper_id.as_str() {
                                     "GACSPH" => [0.20, 0.94, 1.0],
-                                    "GAWEAT" => [0.46, 0.78, 1.0],
-                                    "NAIRON" => [1.0, 0.24, 0.16],
-                                    _ => [1.0, 0.58, 0.18],
+                                    "GAWEAT" => [0.18, 0.96, 0.56],
+                                    "NAIRON" => [1.0, 0.18, 0.10],
+                                    _ => [1.0, 0.46, 0.12],
                                 };
                                 cam_uniform.combat.add(
                                     shadow_focus.0,
@@ -4079,6 +4115,248 @@ fn classify_surface_impact(
                     }
                     let is_nuke_silo = upper_id == "NAMISL";
                     let nuke_open_frame = entity.turret_anim_frame.frame();
+                    // Check if a live ascending Nuclear Missile (`NukeUp`) is currently launching from
+                    // this silo! Keep the twin armored doors WIDE OPEN while the rocket climbs clear
+                    // of the silo (`climb_y < 14.0`), suppress the static inner rocket mesh so there
+                    // is no duplicate missile, and ONLY smoothly close the doors AFTER the missile clears!
+                    let mut nuke_live_ascending = false;
+                    let mut nuke_post_launch_open = 0.0_f32;
+                    let mut nuke_suppress_static_rocket = false;
+                    if is_nuke_silo {
+                        let ent_id = entity.stable_id();
+                        for (_proj_id, projectile) in sim.projectiles().iter() {
+                            let ptype = projectile
+                                .payload()
+                                .projectile_type()
+                                .map(|id| interner.resolve(id).to_ascii_uppercase());
+                            if ptype
+                                .as_deref()
+                                .is_some_and(|n| n.contains("NUKE") && !n.contains("DOWN"))
+                            {
+                                let pw = projectile_coord_to_world(projectile.position());
+                                let dx = pw.x - entity_cx;
+                                let dz = pw.z - entity_cz;
+                                if dx * dx + dz * dz < 3.8 * 3.8 {
+                                    let climb_y = pw.y - entity_world_y;
+                                    nuke_suppress_static_rocket = true;
+                                    if climb_y < 14.0 {
+                                        nuke_live_ascending = true;
+                                        world_3d.vfx.nuke_silo_launch_open.insert(ent_id, now_secs);
+                                    }
+                                }
+                            }
+                        }
+                        if nuke_live_ascending {
+                            nuke_post_launch_open = 1.0;
+                        } else if let Some(&last_open) = world_3d.vfx.nuke_silo_launch_open.get(&ent_id) {
+                            let elapsed = (now_secs - last_open).max(0.0) as f32;
+                            if elapsed < 1.65 {
+                                nuke_suppress_static_rocket = true;
+                                // Hold briefly (0.25s) as rocket clears sky, then smoothly close over 1.3s
+                                nuke_post_launch_open = if elapsed <= 0.25 {
+                                    1.0
+                                } else {
+                                    (1.0 - (elapsed - 0.25) / 1.30).clamp(0.0, 1.0)
+                                };
+                            } else {
+                                world_3d.vfx.nuke_silo_launch_open.remove(&ent_id);
+                            }
+                        }
+                    }
+                    // Superweapon 1-minute countdown (`left <= 900` frames at 15 FPS) & ready stage:
+                    // drives Iron Curtain red orb + white energy curtain, Weather Control cyan-green orbs
+                    // + lightning, Chronosphere opening dome + core + rotating coils, and Nuclear Silo
+                    // opening twin blast doors + rising missile!
+                    let (sw_open_frac, sw_charge_intensity) = if cat == EntityCategory::Structure
+                        && online
+                        && !entity.in_construction_bstate()
+                        && !entity.building_down()
+                        && matches!(
+                            upper_id.as_str(),
+                            "NAIRON" | "GAWEAT" | "GACSPH" | "NAMISL" | "YAGNTC" | "YAPPET" | "YAPPPT"
+                        )
+                    {
+                        let mut best_open = 0.0_f32;
+                        let mut best_charge = 0.0_f32;
+                        for line in entity.hud.super_charges() {
+                            if line.ready_kind.is_some() || line.left <= 0 {
+                                best_open = 1.0;
+                                best_charge = 1.0;
+                            } else if line.left <= 900 {
+                                let open = ((900 - line.left) as f32 / 30.0).clamp(0.0, 1.0);
+                                let charge = (0.50 + 0.50 * (1.0 - line.left as f32 / 900.0)).clamp(0.50, 1.0);
+                                best_open = best_open.max(open);
+                                best_charge = best_charge.max(charge);
+                            }
+                        }
+                        if is_nuke_silo && (nuke_open_frame > 0 || nuke_post_launch_open > 0.0) {
+                            let lo = nuke_post_launch_open
+                                .max((nuke_open_frame as f32 / 6.0).clamp(0.0, 1.0));
+                            best_open = best_open.max(lo);
+                            best_charge = best_charge.max(lo);
+                        }
+                        (best_open, best_charge)
+                    } else if is_nuke_silo && (nuke_open_frame > 0 || nuke_post_launch_open > 0.0) {
+                        let lo = nuke_post_launch_open
+                            .max((nuke_open_frame as f32 / 6.0).clamp(0.0, 1.0));
+                        (lo, lo)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    // Emit dedicated 3D Superweapon 1-minute / ready VFX & intense dynamic combat lights!
+                    if sw_charge_intensity > 0.02 && fog_visible && !limbs.is_empty() {
+                        let to_world = anchor * body_rot;
+                        let ent_seed = entity.stable_id();
+                        match upper_id.as_str() {
+                            "NAIRON" => {
+                                let orb_ctr = to_world.transform_point3(Vec3::new(-0.14, -0.63, 52.38));
+                                let base_ctr = to_world.transform_point3(Vec3::new(-0.14, -0.63, 10.5));
+                                let orb_edge = to_world.transform_point3(Vec3::new(20.66, -0.63, 52.38));
+                                let orb_r = orb_edge.distance(orb_ctr).max(0.28);
+                                crate::render::world_3d_fx::push_iron_curtain_ready_fx(
+                                    &mut fx_add_verts,
+                                    orb_ctr,
+                                    base_ctr,
+                                    orb_r,
+                                    cam_forward,
+                                    cam_right,
+                                    cam_up,
+                                    t_anim,
+                                    sw_charge_intensity,
+                                    ent_seed,
+                                );
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    orb_ctr,
+                                    base_ctr,
+                                    [1.0, 0.14, 0.08],
+                                    6.8,
+                                    (0.85 + 0.45 * night_light_mul) * sw_charge_intensity,
+                                );
+                            }
+                            "GAWEAT" => {
+                                let top_orb = to_world.transform_point3(Vec3::new(0.0, 0.0, 67.3));
+                                let top_edge = to_world.transform_point3(Vec3::new(22.0, 0.0, 67.3));
+                                let orb_r = top_edge.distance(top_orb).max(0.32);
+                                let outer_orbs = [
+                                    to_world.transform_point3(Vec3::new(0.0, 46.7, 23.8)),
+                                    to_world.transform_point3(Vec3::new(0.0, -46.7, 23.8)),
+                                    to_world.transform_point3(Vec3::new(46.7, 0.0, 23.8)),
+                                    to_world.transform_point3(Vec3::new(-46.7, 0.0, 23.8)),
+                                ];
+                                crate::render::world_3d_fx::push_weather_control_ready_fx(
+                                    &mut fx_add_verts,
+                                    top_orb,
+                                    outer_orbs,
+                                    orb_r,
+                                    cam_forward,
+                                    cam_right,
+                                    cam_up,
+                                    t_anim,
+                                    sw_charge_intensity,
+                                    ent_seed,
+                                );
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    top_orb,
+                                    Vec3::new(entity_cx, entity_world_y + 0.5, entity_cz),
+                                    [0.18, 0.96, 0.56],
+                                    7.2,
+                                    (0.88 + 0.48 * night_light_mul) * sw_charge_intensity,
+                                );
+                            }
+                            "GACSPH" if sw_open_frac > 0.06 => {
+                                let core_ctr = to_world.transform_point3(Vec3::new(43.0, 0.0, 26.0));
+                                let rim_pt = to_world.transform_point3(Vec3::new(43.0 + 34.0, 0.0, 26.0));
+                                let chamber_r = rim_pt.distance(core_ctr).max(0.40);
+                                crate::render::world_3d_fx::push_chronosphere_ready_fx(
+                                    &mut fx_add_verts,
+                                    core_ctr,
+                                    chamber_r,
+                                    cam_forward,
+                                    cam_right,
+                                    cam_up,
+                                    t_anim,
+                                    sw_open_frac,
+                                    sw_charge_intensity,
+                                    ent_seed,
+                                );
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    core_ctr,
+                                    core_ctr,
+                                    [0.16, 0.92, 1.0],
+                                    6.8,
+                                    (0.92 + 0.45 * night_light_mul) * sw_open_frac * sw_charge_intensity,
+                                );
+                            }
+                            "NAMISL" if sw_open_frac > 0.06 => {
+                                let pit_ctr = to_world.transform_point3(Vec3::new(0.0, 0.0, 12.0));
+                                let pit_edge = to_world.transform_point3(Vec3::new(28.0, 0.0, 12.0));
+                                let pit_r = pit_edge.distance(pit_ctr).max(0.32);
+                                crate::render::world_3d_fx::push_nuke_silo_ready_fx(
+                                    &mut fx_add_verts,
+                                    pit_ctr,
+                                    pit_r,
+                                    cam_forward,
+                                    cam_right,
+                                    cam_up,
+                                    t_anim,
+                                    sw_open_frac,
+                                    sw_charge_intensity,
+                                );
+                                if (binary_frame.wrapping_add(ent_seed as u32)) % 14 == 0
+                                    && _eye.distance_squared(pit_ctr) < 52.0 * 52.0
+                                {
+                                    world_3d.vfx.spawn_cooling_steam(
+                                        pit_ctr + Vec3::Y * 0.16,
+                                        [0.92, 0.72, 0.56],
+                                    );
+                                }
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    pit_ctr + Vec3::Y * 0.45,
+                                    pit_ctr,
+                                    [1.0, 0.42, 0.08],
+                                    6.2,
+                                    (0.84 + 0.42 * night_light_mul) * sw_open_frac * sw_charge_intensity,
+                                );
+                            }
+                            "YAGNTC" | "YAPPET" | "YAPPPT" => {
+                                let is_gen = upper_id == "YAGNTC";
+                                let top_z = if is_gen { 134.0 } else { 106.0 };
+                                let base_z = if is_gen { 42.0 } else { 82.0 };
+                                let spire_top = to_world.transform_point3(Vec3::new(0.0, 0.0, top_z));
+                                let spire_base = to_world.transform_point3(Vec3::new(0.0, 0.0, base_z));
+                                let rim_r = to_world
+                                    .transform_point3(Vec3::new(28.0, 0.0, base_z))
+                                    .distance(spire_base)
+                                    .max(0.32);
+                                crate::render::world_3d_fx::push_yuri_superweapon_ready_fx(
+                                    &mut fx_add_verts,
+                                    spire_top,
+                                    spire_base,
+                                    rim_r,
+                                    cam_forward,
+                                    cam_right,
+                                    cam_up,
+                                    t_anim,
+                                    sw_charge_intensity,
+                                    is_gen,
+                                    ent_seed,
+                                );
+                                cam_uniform.combat.add(
+                                    shadow_focus.0,
+                                    spire_top,
+                                    spire_base,
+                                    [0.90, 0.24, 1.0],
+                                    6.8,
+                                    (0.86 + 0.46 * night_light_mul) * sw_charge_intensity,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     let tstep =
                         (vxl_raster::voxel_facing_step_u16(entity.pose.turret) & 31) as u8;
                     let struct_turret_rot = if is_fps_self_ctrl {
@@ -4126,14 +4404,57 @@ fn classify_surface_impact(
                     let sockets = world_3d.infantry_ports(&upper_id, &limbs);
                     let mut muzzle_pose = pose_extra_rot;
                     let first_limb = voxel_draws.len();
-                    let actor_mesh = VoxelMeshKey::new(render_key, 0, 0, 0);
+                    let is_hd_nuke_silo = is_nuke_silo && limbs.len() == 3;
+                    let actor_mesh = VoxelMeshKey::new(
+                        if active_custom_key != upper_id {
+                            active_custom_key
+                        } else {
+                            render_key
+                        },
+                        0,
+                        0,
+                        0,
+                    );
                     for (limb_idx, local) in limbs.into_iter().enumerate() {
-                        if is_nuke_silo && limb_idx == 1 && nuke_open_frame <= 0 {
+                        if is_nuke_silo && !is_hd_nuke_silo && limb_idx == 1 && nuke_open_frame <= 0 && sw_open_frac <= 0.05 {
                             continue;
                         }
-                        let missile_lift_xf = if is_nuke_silo && limb_idx == 1 {
-                            let dz_vxl = 8.0 + (nuke_open_frame as f32 * 4.5).clamp(0.0, 56.0);
-                            Mat4::from_translation(Vec3::new(0.0, 0.0, dz_vxl))
+                        let missile_lift_xf = if is_hd_nuke_silo && (limb_idx == 1 || limb_idx == 2) && sw_open_frac > 0.001 {
+                            // Authentic RA2 NAMISL_F: both shells stay hinged together at the rear spine
+                            // `(0, +22)` and swing open ±45° to form a connected 90° right-angle V-cradle!
+                            let angle = sw_open_frac * 45.0_f32.to_radians();
+                            let spine = Vec3::new(0.0, 22.0, 0.0);
+                            if limb_idx == 1 {
+                                rotate_around_vxl_pivot(spine, -angle)
+                            } else {
+                                rotate_around_vxl_pivot(spine, angle)
+                            }
+                        } else if is_nuke_silo && !is_hd_nuke_silo && limb_idx == 1 {
+                            if nuke_open_frame > 0 {
+                                let dz_vxl = 8.0 + (nuke_open_frame as f32 * 4.5).clamp(0.0, 56.0);
+                                Mat4::from_translation(Vec3::new(0.0, 0.0, dz_vxl))
+                            } else {
+                                // Smoothly elevate Nuclear Missile into armed ready posture inside the opened silo pit
+                                let z_scale = 0.55 + 0.45 * sw_open_frac;
+                                Mat4::from_translation(Vec3::new(0.0, 0.0, 4.0 * sw_open_frac))
+                                    * Mat4::from_scale(Vec3::new(1.0, 1.0, z_scale))
+                            }
+                        } else if is_nuke_silo && !is_hd_nuke_silo && (limb_idx == 2 || limb_idx == 3) && sw_open_frac > 0.001 {
+                            let angle = sw_open_frac * 78.0_f32.to_radians();
+                            if limb_idx == 2 {
+                                rotate_around_vxl_pivot(Vec3::new(-24.0, -32.0, 0.0), -angle)
+                            } else {
+                                rotate_around_vxl_pivot(Vec3::new(-24.0, 32.0, 0.0), angle)
+                            }
+                        } else if upper_id == "GACSPH" && limb_idx == 1 && sw_open_frac > 0.001 {
+                            // Authentic RA2 GACSPH: front half-dome retracts backward cleanly inside fixed rear half!
+                            let piv = Vec3::new(37.14, 0.0, 14.5);
+                            let angle = -sw_open_frac * 86.0_f32.to_radians();
+                            let tuck = 1.0 - 0.08 * sw_open_frac;
+                            Mat4::from_translation(piv)
+                                * Mat4::from_rotation_y(angle)
+                                * Mat4::from_scale(Vec3::splat(tuck))
+                                * Mat4::from_translation(-piv)
                         } else if limb_idx == 1 && upper_id == "ATESLA" && online {
                             let spd = if attacking { 4.5 } else { 2.0 };
                             Mat4::from_rotation_z(t_anim * spd)
@@ -4141,26 +4462,26 @@ fn classify_surface_impact(
                             && (upper_id == "GAAIRC" || upper_id == "AMRADR")
                             && online
                         {
-                            // Swing Airforce Command HQ radar dish back and forth around its mast neck
+                            // Swing Airforce Command HQ radar dish back and forth around its exact mast neck
                             rotate_around_vxl_pivot(
-                                Vec3::new(-44.0, -1.4, 0.0),
+                                Vec3::new(-50.0, -0.8, 0.0),
                                 radar_swing_angle(t_anim),
                             )
                         } else if limb_idx == 1 && upper_id == "NARADR" && online {
-                            // Swing Soviet Radar main dish back and forth around its pedestal center
+                            // Swing Soviet Radar main dish back and forth around its exact mast center
                             rotate_around_vxl_pivot(
-                                Vec3::new(8.9, 2.3, 0.0),
+                                Vec3::new(0.6, 0.7, 0.0),
                                 radar_swing_angle(t_anim),
                             )
                         } else if limb_idx == 1 && upper_id == "NAPSIS" && online {
                             // Spin Psychic Sensor upper spire smoothly around its central mast axis
                             rotate_around_vxl_pivot(Vec3::new(0.62, -0.22, 0.0), t_anim * 2.0)
                         } else if limb_idx == 1 && upper_id == "YAPSYT" && online {
-                            // Spin Psychic Tower upper grey disc + 4 coiled prongs + spire when powered
-                            rotate_around_vxl_pivot(Vec3::new(0.7, 0.2, 0.0), t_anim * 1.8)
+                            // Spin Psychic Tower upper 4 coiled prongs + spire around exact deck pivot
+                            rotate_around_vxl_pivot(Vec3::new(-0.67, -1.59, 0.0), t_anim * 1.8)
                         } else if limb_idx == 1 && upper_id == "GASPYSAT" && online {
-                            // Rotate Spy Satellite left tower small upper radar dish when powered
-                            rotate_around_vxl_pivot(Vec3::new(-24.4, -18.4, 0.0), t_anim * 1.8)
+                            // Rotate Spy Satellite front-left tower small upper radar dish around exact mast pivot
+                            rotate_around_vxl_pivot(Vec3::new(-23.4, -26.0, 0.0), t_anim * 1.8)
                         } else if limb_idx == 1 && upper_id == "YACNST" && online {
                             // Rotate Yuri Construction Yard top tower dish when powered
                             rotate_around_vxl_pivot(Vec3::new(16.25, 54.75, 0.0), t_anim * 1.6)
@@ -4171,11 +4492,11 @@ fn classify_surface_impact(
                             // Rotate Yuri Battle Lab upper psychic antenna vane around its dome center
                             rotate_around_vxl_pivot(Vec3::new(-30.3, -2.5, 0.0), t_anim * 2.0)
                         } else if upper_id == "GAROBO" && matches!(limb_idx, 1..=3) && online {
-                            // Spin Robot Control Center 3 top reflector dishes around each tower's pedestal
+                            // Spin Robot Control Center 3 outer tower dishes around each tower's exact pivot
                             let piv = match limb_idx {
-                                1 => Vec3::new(15.26, 17.12, 0.0),
-                                2 => Vec3::new(-34.31, 0.79, 0.0),
-                                _ => Vec3::new(7.28, -28.18, 0.0),
+                                1 => Vec3::new(7.14, 17.25, 0.0),
+                                2 => Vec3::new(-32.78, -7.18, 0.0),
+                                _ => Vec3::new(11.77, -31.04, 0.0),
                             };
                             rotate_around_vxl_pivot(
                                 piv,
@@ -4188,23 +4509,24 @@ fn classify_surface_impact(
                                 (t_anim * 1.15).sin() * 0.42,
                             )
                         } else if limb_idx == 1 && upper_id == "NAFLAK" {
-                            // Rotate only the Flak Cannon upper turret & recoil along its barrel
-                            // while keeping the four concrete base legs stationary on the ground.
-                            // `NAFLAK.vxl` + `NAFLAK.hva` places the resting barrel at ~+62.8 deg;
-                            // align it cleanly to +X before applying recoil and `struct_turret_rot`.
-                            let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
-                            struct_turret_rot
-                                * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
-                                * Mat4::from_rotation_z(-62.8_f32.to_radians())
-                        } else if limb_idx == 1 && upper_id == "GTGCAN" {
-                            // Rotate ONLY upper turret (limb 0 base stays fixed). The adaptive VXL
-                            // turret rests diagonally at +45 deg, so align it to +X before aiming.
-                            let piv = Vec3::new(-5.5, -5.2, 0.0);
+                            // Rotate only the Flak Cannon upper AA turret around its exact pedestal pivot
+                            // (new HD NAFLAK resting barrel points at +81.4 deg; align cleanly to +X!)
+                            let piv = Vec3::new(0.0, -2.3, 0.0);
                             let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
                             Mat4::from_translation(piv)
                                 * struct_turret_rot
                                 * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
-                                * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_4)
+                                * Mat4::from_rotation_z(-81.4_f32.to_radians())
+                                * Mat4::from_translation(-piv)
+                        } else if limb_idx == 1 && upper_id == "GTGCAN" {
+                            // Rotate ONLY upper Grand Cannon turret around exact turntable pivot (-7.8, -8.1)
+                            // (new HD GTGCAN resting barrel points at +42.3 deg; align cleanly to +X!)
+                            let piv = Vec3::new(-7.8, -8.1, 0.0);
+                            let rec = if rec_active { -0.14_f32 } else { 0.0_f32 };
+                            Mat4::from_translation(piv)
+                                * struct_turret_rot
+                                * Mat4::from_translation(Vec3::new(rec, 0.0, 0.0))
+                                * Mat4::from_rotation_z(-42.3_f32.to_radians())
                                 * Mat4::from_translation(-piv)
                         } else {
                             Mat4::IDENTITY
@@ -4269,20 +4591,76 @@ fn classify_surface_impact(
                         if let Some((lmin, lmax)) = limb_bounds {
                             expand_aabb_xform(&mut entity_aabb_min, &mut entity_aabb_max, part_mat, lmin, lmax);
                         }
+                        let limb_slice = if slice_params[3] == 0.0
+                            && sw_charge_intensity > 0.02
+                            && limb_idx == 1
+                        {
+                            if upper_id == "NAIRON" {
+                                // Dedicated full-orb glowing molten crimson-red Iron Curtain sphere
+                                [sw_charge_intensity, 0.0, 0.0, -20.0]
+                            } else if upper_id == "GAWEAT" {
+                                // Dedicated full-orb ionized yellow-green Weather Control spheres
+                                [sw_charge_intensity, 0.0, 0.0, -21.0]
+                            } else {
+                                slice_params
+                            }
+                        } else {
+                            slice_params
+                        };
                         voxel_draws.push((
                             key,
                             VoxelInstanceGpu {
                                 model: part_mat.to_cols_array_2d(),
                                 tint_alpha: draw_vxl_tint_alpha,
                                 remap_and_pal: [remap_row, auto_paint_flag | material],
-                                slice_params,
+                                slice_params: limb_slice,
                             },
                         ));
                     }
+                    // For the new HD 3-limb NAMISL (SILO_BASE + SHELL_L + SHELL_R), render the standalone
+                    // 3D `NAMISL_ROCKET` rising cleanly right between the two opened Hammer & Sickle shells!
+                    if is_hd_nuke_silo
+                        && !nuke_suppress_static_rocket
+                        && (sw_open_frac > 0.05 || nuke_open_frame > 0)
+                        && let Some((r_limbs, _, _)) =
+                            world_3d.custom_vxl_limbs_at_frame(device, "NAMISL_ROCKET", 0)
+                    {
+                        let r_xf = if nuke_open_frame > 0 {
+                            let dz_vxl = 8.0 + (nuke_open_frame as f32 * 4.5).clamp(0.0, 56.0);
+                            Mat4::from_translation(Vec3::new(0.0, -3.0, dz_vxl))
+                        } else {
+                            let z_scale = 0.50 + 0.44 * sw_open_frac;
+                            Mat4::from_translation(Vec3::new(0.0, -3.0 * sw_open_frac, 4.0 * sw_open_frac))
+                                * Mat4::from_scale(Vec3::new(0.86, 0.86, z_scale))
+                        };
+                        for (r_idx, r_local) in r_limbs.into_iter().enumerate() {
+                            let r_key = VoxelMeshKey::new("NAMISL_ROCKET", 0, 0, r_idx);
+                            let r_mat = anchor * body_rot * r_xf * r_local;
+                            if let Some((lmin, lmax)) = world_3d.voxel_limb_local_bounds(&r_key) {
+                                expand_aabb_xform(&mut entity_aabb_min, &mut entity_aabb_max, r_mat, lmin, lmax);
+                            }
+                            voxel_draws.push((
+                                r_key,
+                                VoxelInstanceGpu {
+                                    model: r_mat.to_cols_array_2d(),
+                                    tint_alpha: draw_vxl_tint_alpha,
+                                    remap_and_pal: [remap_row, material],
+                                    slice_params,
+                                },
+                            ));
+                        }
+                    }
                     // Use the bounds of the limbs actually drawn. In
                     // particular NAMISL's stowed missile adds no height.
+                    let has_custom_sw_anim = sw_charge_intensity > 0.02
+                        && matches!(
+                            upper_id.as_str(),
+                            "NAIRON" | "GAWEAT" | "GACSPH" | "NAMISL" | "YAGNTC" | "YAPPET" | "YAPPPT"
+                        );
                     if slice_params[3] == 0.0 && entity_aabb_max.y > entity_world_y {
-                        if let Some(palette) = super::view_3d_hud::ready_super_palette(entity, fog_visible) {
+                        if !has_custom_sw_anim
+                            && let Some(palette) = super::view_3d_hud::ready_super_palette(entity, fog_visible)
+                        {
                             for (_, part) in &mut voxel_draws[first_limb..] {
                                 part.slice_params = [-f32::from(palette), entity_world_y, entity_aabb_max.y, 0.];
                             }
@@ -6415,9 +6793,18 @@ fn classify_surface_impact(
                 } else {
                     Vec3::Y
                 };
-                if let Some((limbs, model_h, _)) =
-                    world_3d.custom_vxl_limbs_at_frame(device, "NAMISL", 0)
-                {
+                let nuke_rocket = world_3d
+                    .custom_vxl_limbs_at_frame(device, "NAMISL_ROCKET", 0)
+                    .map(|(l, mh, _)| ("NAMISL_ROCKET", l, mh, false))
+                    .or_else(|| {
+                        world_3d
+                            .custom_vxl_limbs_at_frame(device, "NAMISL", 0)
+                            .map(|(l, mh, _)| {
+                                let warhead_only = l.len() >= 2;
+                                ("NAMISL", l, mh, warhead_only)
+                            })
+                    });
+                if let Some((rocket_key, limbs, model_h, warhead_only)) = nuke_rocket {
                     let rx = (p_world.x.floor().max(0.0) as u16)
                         .min(live_terrain.map_or(u16::MAX, |t| t.width().saturating_sub(1)));
                     let ry = (p_world.z.floor().max(0.0) as u16)
@@ -6429,10 +6816,7 @@ fn classify_surface_impact(
                         glam::Quat::from_rotation_arc(Vec3::Y, missile_dir)
                     };
                     let spin = glam::Quat::from_axis_angle(Vec3::Y, now_secs as f32 * 2.4);
-                    // NAMISL.vxl is split into limb 0 (SILO_BASE) and limb 1 (MISSILE);
-                    // airborne projectiles render ONLY the nuclear warhead missile centered along flight axis.
-                    let warhead_only = limbs.len() >= 2;
-                    let center_shift = if warhead_only {
+                    let center_shift = if warhead_only || rocket_key == "NAMISL_ROCKET" {
                         Mat4::from_translation(Vec3::new(0.0, -0.26 * model_h, 0.0))
                     } else {
                         Mat4::IDENTITY
@@ -6446,7 +6830,7 @@ fn classify_surface_impact(
                             continue;
                         }
                         voxel_draws.push((
-                            VoxelMeshKey::new("NAMISL", 0, 0, limb_idx),
+                            VoxelMeshKey::new(rocket_key, 0, 0, limb_idx),
                             VoxelInstanceGpu {
                                 model: (anchor * local).to_cols_array_2d(),
                                 tint_alpha: [tint[0], tint[1], tint[2], 1.0],

@@ -227,6 +227,11 @@ impl McPostProcessor {
             .as_ref()
             .is_none_or(|t| t.width != vw || t.height != vh);
         if needs_rebuild {
+            if self.targets.take().is_some() {
+                // Reclaim previous full-screen HDR/depth targets on Vulkan/DX12 before allocating
+                // the new set so resizing/switching never spikes 2x VRAM on 2GB/4GB GPUs.
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
             let bloom_w = (vw / 2).max(1);
             let bloom_h = (vh / 2).max(1);
             let make_tex = |label, w, h, fmt| {
@@ -501,8 +506,18 @@ impl McPostProcessor {
             ([0.5, 0.15], 0.0)
         };
 
-        let rain_dim = if (0.5..2.5).contains(&weather_kind) {
-            weather_intensity * if weather_kind > 1.5 { 0.58 } else { 0.34 }
+        let rain_dim = if weather_kind > 0.5 && theater <= 3.5 {
+            let w_int = weather_intensity.clamp(0.0, 1.0);
+            let t = (w_int / 0.25).clamp(0.0, 1.0);
+            let curve = t * t * (3.0 - 2.0 * t) * (0.76 + 0.24 * w_int);
+            let base = if weather_kind > 1.5 && weather_kind < 2.5 {
+                0.98
+            } else if weather_kind >= 2.5 || (theater - 1.0).abs() < 0.25 {
+                0.74
+            } else {
+                0.84
+            };
+            (base * curve).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -525,7 +540,7 @@ impl McPostProcessor {
             sun: [
                 sun_uv[0],
                 sun_uv[1],
-                sun_vis * (1.0 - rain_dim * 0.85),
+                sun_vis * (1.0 - rain_dim * 1.45).clamp(0.0, 1.0),
                 if pack.light_shafts_enabled { pack.light_shaft_strength } else { 0.0 },
             ],
             atmos: [pack.fog_density, pack.vignette_strength, pack.sharpen_strength, pack.sun_glow],

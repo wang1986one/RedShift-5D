@@ -230,7 +230,11 @@ impl Simulation {
             .substrate
             .entities
             .get(actor)
-            .is_some_and(|e| e.owner() == owner && e.is_live_on_map() && !e.death.is_dying())
+            .is_some_and(|e| {
+                self.crew_controls_unit_house(source, owner, e.owner())
+                    && e.is_live_on_map()
+                    && !e.death.is_dying()
+            })
         {
             return false;
         }
@@ -340,7 +344,7 @@ impl Simulation {
         else {
             return false;
         };
-        if e.owner() == owner {
+        if e.owner() == owner || self.control_projection().can_order(e.owner()) {
             return true;
         }
         let (x, y) = (e.position.rx(), e.position.ry());
@@ -783,7 +787,7 @@ impl Simulation {
             hash_round(b, &mut h);
         }
         for s in &self.fps_salvos {
-            (s.delay, s.facing, xyz(s.center.to_array())).hash(&mut h);
+            (s.delay, s.facing, xyz(s.center.to_array()), s.rounds.len() as u64).hash(&mut h);
             for b in &s.rounds {
                 hash_round(b, &mut h);
             }

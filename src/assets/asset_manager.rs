@@ -1871,9 +1871,21 @@ impl AssetManager {
         let maps = &archives.map_prefix;
         match mode {
             MediaArchiveMode::Numbered { media_index } => {
-                let number = media_index.wrapping_add(1);
-                self.mount_reported_archive(&format!("{maps}{number:02}.mix"), policy)?;
-                self.mount_startup_archive(&format!("maps{number:02}.mix"), false, policy)?;
+                if maps.eq_ignore_ascii_case("maps") {
+                    // Original Red Alert 2 (`-ra2`) stores Allied missions on CD 1 (`maps01.mix`)
+                    // and Soviet missions on CD 2 (`maps02.mix`); there is no `maps03.mix`.
+                    // Mount both digital discs so every stock singleplayer and co-op RA2 campaign opens.
+                    let m1 = self.mount_startup_archive("maps01.mix", false, policy)?;
+                    let m2 = self.mount_startup_archive("maps02.mix", false, policy)?;
+                    if !m1 && !m2 {
+                        let number = media_index.wrapping_add(1);
+                        self.mount_reported_archive(&format!("{maps}{number:02}.mix"), policy)?;
+                    }
+                } else {
+                    let number = media_index.wrapping_add(1);
+                    self.mount_reported_archive(&format!("{maps}{number:02}.mix"), policy)?;
+                    self.mount_startup_archive(&format!("maps{number:02}.mix"), false, policy)?;
+                }
             }
             MediaArchiveMode::CdWildcard => {
                 let wildcard = format!("{}*.MIX", maps.to_ascii_uppercase());
@@ -1918,9 +1930,20 @@ impl AssetManager {
         let movmd = &archives.movie_prefix;
         match mode {
             MediaArchiveMode::Numbered { media_index } => {
-                let number = media_index.wrapping_add(1);
-                if !self.mount_startup_archive(&format!("{movmd}{number:02}.mix"), false, policy)? {
-                    self.mount_reported_archive(&format!("movies{number:02}.mix"), policy)?;
+                if movmd.eq_ignore_ascii_case("movies") {
+                    // Original Red Alert 2 (`-ra2`) stores Allied cutscenes in `movies01.mix`
+                    // and Soviet cutscenes in `movies02.mix` (no `movies03.mix`).
+                    let v1 = self.mount_startup_archive("movies01.mix", false, policy)?;
+                    let v2 = self.mount_startup_archive("movies02.mix", false, policy)?;
+                    if !v1 && !v2 {
+                        let number = media_index.wrapping_add(1);
+                        self.mount_reported_archive(&format!("movies{number:02}.mix"), policy)?;
+                    }
+                } else {
+                    let number = media_index.wrapping_add(1);
+                    if !self.mount_startup_archive(&format!("{movmd}{number:02}.mix"), false, policy)? {
+                        self.mount_reported_archive(&format!("movies{number:02}.mix"), policy)?;
+                    }
                 }
             }
             MediaArchiveMode::CdWildcard => {

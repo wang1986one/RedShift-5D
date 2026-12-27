@@ -414,6 +414,32 @@ pub(crate) fn load_with_registered_scenario_assets(
     .map_err(|error| error.to_string())
 }
 
+pub fn load_campaign_stage_with_assets(
+    retail_dir: &Path,
+    map_file_name: &str,
+    seed: u32,
+    launch: crate::sim::scenario_bootstrap::AuthoredCampaignLaunch<'_>,
+    assets: &mut AssetManager,
+    process_rules: Option<&mut crate::rules::process_owner::NativeRulesProcessOwner>,
+) -> Result<HeadlessScenario, String> {
+    load_with_assets(
+        retail_dir,
+        map_file_name,
+        seed,
+        HeadlessLaunch::Campaign {
+            launch,
+            manifest: None,
+            game_speed: Some(3),
+            logical_map: Some(map_file_name),
+        },
+        assets,
+        launch.mode,
+        None,
+        process_rules,
+    )
+    .map_err(|error| error.to_string())
+}
+
 fn load_with_assets(
     retail_dir: &Path,
     map_file_name: &str,

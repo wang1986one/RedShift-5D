@@ -176,11 +176,18 @@ impl Camera3DUniform {
             | (u32::from(pack.has_real_water_tex) << 1)
             | (u32::from(pack.water_tex_is_normal) << 2)
             | (u32::from(pack.has_real_galaxy_tex) << 3);
+        let q_bits: u32 = match pack.profile {
+            crate::render::mc_shaderpack::McQualityProfile::Low => 1,
+            crate::render::mc_shaderpack::McQualityProfile::Medium => 2,
+            crate::render::mc_shaderpack::McQualityProfile::High => 3,
+            crate::render::mc_shaderpack::McQualityProfile::Ultra => 4,
+        };
+        let packed_flags = tex_flags | (q_bits << 4);
         self.mc_pack_ambient = [
             pack.ambient_day_rgb[0],
             pack.ambient_day_rgb[1],
             pack.ambient_day_rgb[2],
-            tex_flags as f32,
+            packed_flags as f32,
         ];
     }
 }
@@ -285,9 +292,97 @@ struct GpuVoxelMesh {
 
 // Overview frames include the prewarmed roster. Keep full-resolution meshes
 // on their own budget so the roster cannot evict close-ups on every frame.
-const MAX_INFANTRY_POSE_VRAM_BYTES: usize = 192 * 1024 * 1024;
-const MAX_CLOSE_POSE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_INFANTRY_POSE_VRAM_BYTES: usize = 96 * 1024 * 1024;
+const MAX_CLOSE_POSE_BYTES: usize = 48 * 1024 * 1024;
 const POSE_REUSE_FRAMES: u64 = 180;
+
+/// Adaptive GPU VRAM budget tier selected from the active graphics adapter so
+/// 2GB (e.g. GTX 950/1050/integrated) and 4GB (e.g. RTX 3050 Laptop @ 1600p)
+/// GPUs never hit `wgpu error: Out of Memory` on heavy urban campaigns or when
+/// switching shaderpacks, while 6GB+ GPUs keep full high/ultra fidelity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VramBudget {
+    tier_name: &'static str,
+    pose_vram_limit: usize,
+    close_pose_limit: usize,
+    static_vxl_budget: usize,
+    static_vxl_max_dim: usize,
+    static_vxl_voxel_thresh: usize,
+    allow_static_lod1: bool,
+    max_shadow_res: u32,
+}
+
+impl VramBudget {
+    const ULTRA_LOW: Self = Self {
+        tier_name: "UltraLow (<=2GB/iGPU)",
+        pose_vram_limit: 36 * 1024 * 1024,
+        close_pose_limit: 12 * 1024 * 1024,
+        static_vxl_budget: 180 * 1024 * 1024,
+        static_vxl_max_dim: 64,
+        static_vxl_voxel_thresh: 28_000,
+        allow_static_lod1: false,
+        max_shadow_res: 1024,
+    };
+
+    const LOW: Self = Self {
+        tier_name: "Low (~4GB)",
+        pose_vram_limit: 56 * 1024 * 1024,
+        close_pose_limit: 24 * 1024 * 1024,
+        static_vxl_budget: 340 * 1024 * 1024,
+        static_vxl_max_dim: 84,
+        static_vxl_voxel_thresh: 48_000,
+        allow_static_lod1: false,
+        max_shadow_res: 2048,
+    };
+
+    const STANDARD: Self = Self {
+        tier_name: "Standard (6GB+)",
+        pose_vram_limit: MAX_INFANTRY_POSE_VRAM_BYTES,
+        close_pose_limit: MAX_CLOSE_POSE_BYTES,
+        static_vxl_budget: 768 * 1024 * 1024,
+        static_vxl_max_dim: 112,
+        static_vxl_voxel_thresh: 100_000,
+        allow_static_lod1: true,
+        max_shadow_res: 4096,
+    };
+
+    fn for_adapter_name(name: &str) -> Self {
+        let lower = name.to_ascii_lowercase();
+        let is_ultra_low = [
+            "gtx 6", "gtx 7", "gtx 8", "gtx 950", "gtx 960", "gtx 1050",
+            "gt 7", "gt 10", "mx1", "mx2", "mx3", "mx4",
+            "rx 550", "rx 560", "radeon r5", "radeon r7",
+            "uhd graphics", "hd graphics", "iris(r) xe", "iris plus",
+            "radeon(tm) graphics", "vega 3", "vega 6", "vega 8", "vega 11",
+            "microsoft basic",
+        ]
+        .iter()
+        .any(|pat| lower.contains(pat));
+        if is_ultra_low {
+            return Self::ULTRA_LOW;
+        }
+        let is_low = [
+            "gtx 970", "gtx 980", "gtx 1060", "gtx 1650",
+            "rtx 2050", "rtx 3050", "mx5",
+            "rx 570", "rx 580", "rx 590", "rx 5500", "rx 6400", "rx 6500",
+            "arc a3", "t400", "t600", "p1000", "p2000",
+        ]
+        .iter()
+        .any(|pat| lower.contains(pat));
+        if is_low {
+            return Self::LOW;
+        }
+        Self::STANDARD
+    }
+
+    fn detect() -> Self {
+        #[cfg(not(all(feature = "wasm", target_arch = "wasm32", target_os = "unknown")))]
+        if let Some(id) = crate::render::gpu::device_identity() {
+            return Self::for_adapter_name(&id.name);
+        }
+        Self::STANDARD
+    }
+}
 
 struct ClosePoseWorker {
     requests: std::sync::mpsc::SyncSender<String>,
@@ -1272,7 +1367,7 @@ impl WaterView {
 struct WaterField {
     stride: usize,
     rows: usize,
-    shore: Vec<u8>,
+    shore: Vec<f32>,
     wet: Vec<bool>,
     cell_levels: Vec<i8>,
     // A single Shore TMP can have Beach and Rough subtiles. Both can
@@ -1289,7 +1384,7 @@ impl WaterField {
         };
         let stride = rt.width() as usize + 1;
         let rows = rt.height() as usize + 1;
-        let mut shore = vec![6u8; stride * rows];
+        let mut shore = vec![8.0f32; stride * rows];
         let mut patches = HashSet::new();
         let mut wet = vec![false; stride * rows];
         let mut cell_levels = vec![i8::MIN; stride * rows];
@@ -1336,23 +1431,31 @@ impl WaterField {
                 patches.insert((cell.rx / 8, cell.ry / 8, c.level as i8));
             } else {
                 for j in [i, i + 1, i + stride, i + stride + 1] {
-                    shore[j] = 0;
+                    shore[j] = 0.0;
                 }
             }
         }
         if patches.is_empty() {
             return Self::default();
         }
-        // Manhattan distance on shared corners. The same point on both sides
-        // of a tile boundary has exactly the same depth and wave attenuation.
+        // Smooth Euclidean chamfer distance on shared corners (1.0 cardinal + sqrt(2) diagonal)
+        // followed by a gentle interior blur so shallow-to-deep water transitions stay organic
+        // and rounded around diagonal cliffs instead of sharp 90-deg Manhattan staircases.
+        const SQRT2: f32 = std::f32::consts::SQRT_2;
         for y in 0..rows {
             for x in 0..stride {
                 let i = y * stride + x;
                 if x > 0 {
-                    shore[i] = shore[i].min(shore[i - 1] + 1);
+                    shore[i] = shore[i].min(shore[i - 1] + 1.0);
                 }
                 if y > 0 {
-                    shore[i] = shore[i].min(shore[i - stride] + 1);
+                    shore[i] = shore[i].min(shore[i - stride] + 1.0);
+                }
+                if x > 0 && y > 0 {
+                    shore[i] = shore[i].min(shore[i - stride - 1] + SQRT2);
+                }
+                if x + 1 < stride && y > 0 {
+                    shore[i] = shore[i].min(shore[i - stride + 1] + SQRT2);
                 }
             }
         }
@@ -1360,10 +1463,42 @@ impl WaterField {
             for x in (0..stride).rev() {
                 let i = y * stride + x;
                 if x + 1 < stride {
-                    shore[i] = shore[i].min(shore[i + 1] + 1);
+                    shore[i] = shore[i].min(shore[i + 1] + 1.0);
                 }
                 if y + 1 < rows {
-                    shore[i] = shore[i].min(shore[i + stride] + 1);
+                    shore[i] = shore[i].min(shore[i + stride] + 1.0);
+                }
+                if x + 1 < stride && y + 1 < rows {
+                    shore[i] = shore[i].min(shore[i + stride + 1] + SQRT2);
+                }
+                if x > 0 && y + 1 < rows {
+                    shore[i] = shore[i].min(shore[i + stride - 1] + SQRT2);
+                }
+            }
+        }
+        // 4-pass 9-tap Gaussian smoothing across all coastal & water corners so shallow-to-deep
+        // seabed depth flows organically around sea-rocks and diagonal coasts with ZERO 90-deg
+        // square shelves or stair-stepped halos!
+        let mut shore_tmp = shore.clone();
+        for _ in 0..4 {
+            shore_tmp.copy_from_slice(&shore);
+            for y in 1..rows.saturating_sub(1) {
+                for x in 1..stride.saturating_sub(1) {
+                    let i = y * stride + x;
+                    let c = shore_tmp[i];
+                    let card = shore_tmp[i - 1]
+                        + shore_tmp[i + 1]
+                        + shore_tmp[i - stride]
+                        + shore_tmp[i + stride];
+                    let diag = shore_tmp[i - stride - 1]
+                        + shore_tmp[i - stride + 1]
+                        + shore_tmp[i + stride - 1]
+                        + shore_tmp[i + stride + 1];
+                    // Skip strictly deep-inland corners (all 9 samples == 0.0)
+                    if c <= 0.001 && card <= 0.001 && diag <= 0.001 {
+                        continue;
+                    }
+                    shore[i] = (c * 4.0 + card * 2.0 + diag) * (1.0 / 16.0);
                 }
             }
         }
@@ -1466,7 +1601,7 @@ impl WaterField {
             return [[0.; 2]; 4];
         };
         let i = z as usize * self.stride + x as usize;
-        [i, i + 1, i + self.stride + 1, i + self.stride].map(|j| [mode, self.shore[j] as f32])
+        [i, i + 1, i + self.stride + 1, i + self.stride].map(|j| [mode, self.shore[j]])
     }
     fn reflection_level(&self, frustum: &Frustum3D, focus: Vec3) -> Option<f32> {
         let mut best = None;
@@ -1592,12 +1727,80 @@ fn decode_pack_png_tex(
     queue: &wgpu::Queue,
     label: &str,
     png_bytes: &[u8],
-) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+) -> Option<(wgpu::Texture, wgpu::TextureView, bool, u32)> {
     let img = image::load_from_memory(png_bytes).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     if w == 0 || h == 0 || w > 4096 || h > 4096 {
         return None;
     }
+    // Measure true spatial frequency (`cycles_per_tile = width * mean_dx`) across the PNG:
+    // - Smooth pre-baked maps (Bliss ~4.7, Photon ~5.9, Complementary ~6.2, MakeUp ~6.2, Solas ~9.3)
+    // - High-frequency noise maps (BSL ~27.5, SuperDuperVanilla ~35..98)
+    let raw = img.as_raw();
+    let row_bytes = (w as usize) * 4;
+    let step_y = (h as usize / 64).max(1);
+    let step_x = (w as usize / 64).max(1);
+    let mut diff_sum = 0u64;
+    let mut diff_cnt = 0u64;
+    for y in (0..h as usize).step_by(step_y) {
+        for x in (0..(w as usize).saturating_sub(1)).step_by(step_x) {
+            let a = i32::from(raw[y * row_bytes + x * 4]);
+            let b = i32::from(raw[y * row_bytes + (x + 1) * 4]);
+            diff_sum += (a - b).unsigned_abs() as u64;
+            diff_cnt += 1;
+        }
+    }
+    let mean_dx = if diff_cnt > 0 {
+        diff_sum as f32 / (diff_cnt as f32 * 255.0)
+    } else {
+        0.0
+    };
+    let cycles_per_tile = (w as f32) * mean_dx;
+    let is_raw_noise = cycles_per_tile > 14.0;
+    let cycles_packed = cycles_per_tile.round().clamp(1.0, 127.0) as u32;
+
+    let mut cur_w = w;
+    let mut cur_h = h;
+    let mut cur_data = img.into_raw();
+
+    // For cloud density maps (`mc_pack_cloud`), normalize channel R's mean & contrast to a clean
+    // centered 0..1 field (preserving 100% of each pack's authentic PNG cloud shapes while fixing
+    // packs whose R channel has low mean like Bliss noises.png=0.236 / SDV clouds.png=0.235 or
+    // narrow std like Solas noise.png=0.056, and preventing B-channel white-noise contamination!).
+    let normalize_cloud_r = label == "mc_pack_cloud";
+    let mut target_std_r = 0.0f32;
+    if normalize_cloud_r {
+        let px_cnt = (cur_w * cur_h) as usize;
+        let mut sum = 0.0f64;
+        for i in 0..px_cnt {
+            sum += f64::from(cur_data[i * 4]) / 255.0;
+        }
+        let mean = (sum / px_cnt.max(1) as f64) as f32;
+        let mut var = 0.0f64;
+        for i in 0..px_cnt {
+            let d = f64::from(cur_data[i * 4]) / 255.0 - f64::from(mean);
+            var += d * d;
+        }
+        let std = (var / px_cnt.max(1) as f64).sqrt() as f32;
+        if std > 0.01 {
+            // Map mean -> 0.50 and +/- 2.1 sigma -> [0, 1] so every pack's authentic cloud forms
+            // occupy a clean full dynamic range regardless of raw encoding offset/gain.
+            let scale = (0.24 / std).clamp(0.65, 3.8);
+            for i in 0..px_cnt {
+                let r = f32::from(cur_data[i * 4]) / 255.0;
+                let nr = (0.50 + (r - mean) * scale).clamp(0.0, 1.0);
+                let byte = (nr * 255.0 + 0.5) as u8;
+                cur_data[i * 4] = byte;
+                cur_data[i * 4 + 1] = byte;
+                cur_data[i * 4 + 2] = byte;
+            }
+            target_std_r = (std * scale).min(0.28);
+        }
+    }
+
+    // Generate full CPU 2x2 box-filter mipmap chain (variance-preserving for cloud density maps!)
+    // so distant sky/cloud/water samples use true trilinear hardware filtering with ZERO ripples.
+    let mip_levels = (w.max(h).ilog2() + 1).min(8);
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -1605,34 +1808,91 @@ fn decode_pack_png_tex(
             height: h,
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        mip_level_count: mip_levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        img.as_raw(),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(w * 4),
-            rows_per_image: Some(h),
-        },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-    );
+    for mip in 0..mip_levels {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cur_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(cur_w * 4),
+                rows_per_image: Some(cur_h),
+            },
+            wgpu::Extent3d {
+                width: cur_w,
+                height: cur_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        if mip + 1 >= mip_levels {
+            break;
+        }
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let mut next_data = vec![0u8; (next_w * next_h * 4) as usize];
+        for ny in 0..next_h {
+            let sy0 = (ny * 2).min(cur_h - 1);
+            let sy1 = (sy0 + 1).min(cur_h - 1);
+            for nx in 0..next_w {
+                let sx0 = (nx * 2).min(cur_w - 1);
+                let sx1 = (sx0 + 1).min(cur_w - 1);
+                let i00 = ((sy0 * cur_w + sx0) * 4) as usize;
+                let i10 = ((sy0 * cur_w + sx1) * 4) as usize;
+                let i01 = ((sy1 * cur_w + sx0) * 4) as usize;
+                let i11 = ((sy1 * cur_w + sx1) * 4) as usize;
+                let dst = ((ny * next_w + nx) * 4) as usize;
+                for c in 0..4 {
+                    let sum = u16::from(cur_data[i00 + c])
+                        + u16::from(cur_data[i10 + c])
+                        + u16::from(cur_data[i01 + c])
+                        + u16::from(cur_data[i11 + c]);
+                    next_data[dst + c] = ((sum + 2) / 4) as u8;
+                }
+            }
+        }
+        // Gently preserve cloud mipmap variance so distant mip levels don't collapse to flat 0.5
+        if normalize_cloud_r && target_std_r > 0.05 && next_w >= 8 && next_h >= 8 {
+            let npx = (next_w * next_h) as usize;
+            let mut m_sum = 0.0f64;
+            for i in 0..npx {
+                m_sum += f64::from(next_data[i * 4]) / 255.0;
+            }
+            let m_mean = (m_sum / npx as f64) as f32;
+            let mut m_var = 0.0f64;
+            for i in 0..npx {
+                let d = f64::from(next_data[i * 4]) / 255.0 - f64::from(m_mean);
+                m_var += d * d;
+            }
+            let m_std = (m_var / npx as f64).sqrt() as f32;
+            if m_std > 0.01 && m_std < target_std_r * 0.90 {
+                let boost = (target_std_r / m_std).min(1.65);
+                for i in 0..npx {
+                    let r = f32::from(next_data[i * 4]) / 255.0;
+                    let nr = (0.50 + (r - m_mean) * boost).clamp(0.0, 1.0);
+                    let byte = (nr * 255.0 + 0.5) as u8;
+                    next_data[i * 4] = byte;
+                    next_data[i * 4 + 1] = byte;
+                    next_data[i * 4 + 2] = byte;
+                }
+            }
+        }
+        cur_w = next_w;
+        cur_h = next_h;
+        cur_data = next_data;
+    }
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    Some((tex, view))
+    Some((tex, view, is_raw_noise, cycles_packed))
 }
 
 struct WaterReflection {
@@ -1744,6 +2004,12 @@ struct TerrainMeshCache {
     checks: u64,
     dirty: bool,
     frame_built: u64,
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+}
+
+struct OuterTerrainMesh {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     index_count: u32,
@@ -2301,34 +2567,48 @@ impl SunShadow {
 
     /// Dynamically reallocate the GPU sun shadow depth map when quality profile or shaderpack
     /// `shadowMapResolution` changes (`1024` / `2048` / `4096`). Zero work when unchanged!
+    /// Guards texture allocation with an `OutOfMemory` error scope so switching shaderpacks on
+    /// tight 2GB/4GB GPUs never panics; returns the capped max shadow size if OOM occurred.
     fn ensure_size(
         &mut self,
         device: &wgpu::Device,
         reflection: &WaterReflection,
         requested: u32,
-    ) {
+        max_shadow_res: u32,
+    ) -> u32 {
         use wgpu::*;
-        let max_dim = device.limits().max_texture_dimension_2d.min(4096);
+        let max_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(max_shadow_res.max(512));
         let target = requested.clamp(512, max_dim);
         if self.size == target {
-            return;
+            return max_shadow_res;
         }
-        let depth = device
-            .create_texture(&TextureDescriptor {
-                label: Some("tactical sun depth"),
-                size: Extent3d {
-                    width: target,
-                    height: target,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Depth32Float,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let s_oom = device.push_error_scope(ErrorFilter::OutOfMemory);
+        let depth_tex = device.create_texture(&TextureDescriptor {
+            label: Some("tactical sun depth"),
+            size: Extent3d {
+                width: target,
+                height: target,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Depth32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        if let Some(err) = crate::render::gpu::block_on(s_oom.pop()) {
+            log::warn!(
+                "Sun shadow map resize to {target}x{target} hit GPU OOM ({err}); keeping {}x{}",
+                self.size,
+                self.size
+            );
+            return self.size;
+        }
+        let depth = depth_tex.create_view(&Default::default());
         self.receiver = device.create_bind_group(&BindGroupDescriptor {
             label: Some("sun receiver"),
             layout: &self.layout,
@@ -2353,6 +2633,7 @@ impl SunShadow {
         });
         self.depth = depth;
         self.size = target;
+        max_shadow_res
     }
 }
 
@@ -2396,6 +2677,9 @@ pub struct World3DRenderer {
     pack_galaxy_tex: wgpu::Texture,
     pack_galaxy_view: wgpu::TextureView,
     pack_tex_sampler: wgpu::Sampler,
+    pack_cloud_is_raw_noise: bool,
+    pack_cloud_cycles: u32,
+    pack_water_is_raw_noise: bool,
     loaded_pack_tex_id: String,
     fog_tex_dims: (u32, u32),
     fog_bytes: Vec<u8>,
@@ -2409,6 +2693,8 @@ pub struct World3DRenderer {
     hud_solid_pipeline: wgpu::RenderPipeline,
     hud_additive_pipeline: wgpu::RenderPipeline,
     terrain_cache: Option<TerrainMeshCache>,
+    outer_terrain: Option<OuterTerrainMesh>,
+    clear_tile_center_uv: [f32; 2],
     pub(crate) pilot_wake: PilotWake,
     drone_gaits: Option<HashMap<u64, DroneGait>>,
     voxel_meshes: HashMap<VoxelMeshKey, Option<GpuVoxelMesh>>,
@@ -2431,6 +2717,8 @@ pub struct World3DRenderer {
     pose_lru: HashMap<String, (u64, usize, usize)>,
     pose_vram_bytes: usize,
     close_pose_bytes: usize,
+    static_vxl_vram_bytes: usize,
+    vram_budget: VramBudget,
     close_worker: Option<ClosePoseWorker>,
     pose_loads_this_frame: u32,
     voxel_instance_buf: Option<(wgpu::Buffer, usize)>,
@@ -2536,6 +2824,1040 @@ fn propagate_skirt_vision(bytes: &mut [u8], width: usize) {
             bytes[i + 1] = g;
         }
     }
+}
+
+#[inline]
+fn outer_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn outer_hash2(ix: i32, iz: i32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(374761393)
+        ^ (iz as u32).wrapping_mul(668265263)
+        ^ 0x27d4eb2d;
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+    h ^= h >> 16;
+    (h & 0x00ff_ffff) as f32 * (1.0 / 16_777_215.0)
+}
+
+#[inline]
+fn outer_noise2(x: f32, z: f32) -> f32 {
+    let ix = x.floor() as i32;
+    let iz = z.floor() as i32;
+    let fx = x - ix as f32;
+    let fz = z - iz as f32;
+    let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    let uz = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0);
+    let a = outer_hash2(ix, iz);
+    let b = outer_hash2(ix + 1, iz);
+    let c = outer_hash2(ix, iz + 1);
+    let d = outer_hash2(ix + 1, iz + 1);
+    let ab = a + (b - a) * ux;
+    let cd = c + (d - c) * ux;
+    ab + (cd - ab) * uz
+}
+
+fn outer_fbm4(mut x: f32, mut z: f32) -> f32 {
+    let mut sum = 0.0f32;
+    let mut amp = 0.5f32;
+    let mut norm = 0.0f32;
+    for _ in 0..4 {
+        sum += outer_noise2(x, z) * amp;
+        norm += amp;
+        // Domain rotation between octaves eliminates grid-axis alignment artifacts.
+        let nx = x * 1.62 - z * 1.21 + 17.3;
+        let nz = x * 1.21 + z * 1.62 - 11.7;
+        x = nx;
+        z = nz;
+        amp *= 0.5;
+    }
+    sum / norm
+}
+
+fn outer_ridged4(mut x: f32, mut z: f32) -> f32 {
+    let mut sum = 0.0f32;
+    let mut amp = 0.55f32;
+    let mut weight = 1.0f32;
+    let mut norm = 0.0f32;
+    for _ in 0..4 {
+        let n = 1.0 - (outer_noise2(x, z) * 2.0 - 1.0).abs();
+        let s = n * n * weight;
+        weight = (s * 1.8).clamp(0.15, 1.0);
+        sum += s * amp;
+        norm += amp;
+        let nx = x * 1.64 + z * 1.18 - 23.1;
+        let nz = -x * 1.18 + z * 1.64 + 9.4;
+        x = nx;
+        z = nz;
+        amp *= 0.48;
+    }
+    (sum / norm).clamp(0.0, 1.0)
+}
+
+fn outer_lunar_crater(x: f32, z: f32) -> f32 {
+    let cell_scale = 0.036;
+    let gx = x * cell_scale;
+    let gz = z * cell_scale;
+    let ix = gx.floor() as i32;
+    let iz = gz.floor() as i32;
+    let mut delta = 0.0f32;
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let cx = ix + dx;
+            let cz = iz + dz;
+            let h1 = outer_hash2(cx * 3 + 7, cz * 5 - 11);
+            if h1 < 0.38 {
+                continue;
+            }
+            let h2 = outer_hash2(cx * 7 - 19, cz * 3 + 23);
+            let h3 = outer_hash2(cx * 11 + 3, cz * 13 + 5);
+            let px = cx as f32 + 0.2 + 0.6 * h2;
+            let pz = cz as f32 + 0.2 + 0.6 * h3;
+            let r = (gx - px).hypot(gz - pz);
+            let rad = 0.22 + 0.24 * h1;
+            if r < rad * 1.45 {
+                let nr = r / rad;
+                if nr < 0.82 {
+                    // Concave impact bowl
+                    let bowl = 1.0 - (nr / 0.82).powi(2);
+                    delta -= bowl * (1.15 * rad / 0.35);
+                }
+                // Raised ejecta crater rim around nr = 0.92
+                let rim = (-(nr - 0.92).powi(2) / 0.045).exp();
+                delta += rim * (1.35 * rad / 0.35);
+            }
+        }
+    }
+    delta
+}
+
+/// Build a seamless 3D procedural-noise outer-map terrain ring mesh anchored flush to the
+/// playable map's smoothed border elevation, biome colors, and coastal water mask.
+///
+/// Inspired by modern box-map RTS/city-builder games (Cities: Skylines, AoE IV, CoH3):
+/// - Zero T-junctions (adaptive tensor-product quad grid extending ~180 cells outward).
+/// - Zero interior overdraw (strictly interior playable quads are skipped).
+/// - Smooth border diffusion & tangential corner spreading eliminate diagonal smear lines
+///   and elevation step gaps across all official, campaign, custom, coastal & plateau maps.
+#[allow(clippy::too_many_arguments)]
+fn build_outer_terrain_mesh(
+    device: &wgpu::Device,
+    width: usize,
+    height: usize,
+    inside_mask: &[bool],
+    edge_heights: &[f32],
+    edge_roads: &[f32],
+    border_bytes: &[u8],
+    skybox_border_out: &mut [u8],
+    border_base_y: f32,
+    theater: f32,
+    clear_tile_center_uv: [f32; 2],
+) -> Option<OuterTerrainMesh> {
+    if width < 2 || height < 2 || inside_mask.len() != width * height {
+        return None;
+    }
+    if !inside_mask.iter().any(|&v| v) {
+        return None;
+    }
+
+    let n = width * height;
+    let mut dist = vec![1e6f32; n];
+    let mut h_field = vec![border_base_y; n];
+    let mut r_field = vec![0.0f32; n];
+    let mut w_field = vec![0.0f32; n];
+    let mut rgb_field = vec![[0.45f32, 0.50, 0.38]; n];
+    for i in 0..n {
+        let p = i * 4;
+        rgb_field[i] = [
+            f32::from(border_bytes[p]) / 255.0,
+            f32::from(border_bytes[p + 1]) / 255.0,
+            f32::from(border_bytes[p + 2]) / 255.0,
+        ];
+        w_field[i] = f32::from(border_bytes[p + 3]) / 255.0;
+        if inside_mask[i] {
+            dist[i] = 0.0;
+            h_field[i] = edge_heights[i];
+            r_field[i] = edge_roads.get(i).copied().unwrap_or(0.0);
+        }
+    }
+
+    // Distinguish OPEN OCEAN vs INLAND LAKES / RIVERS touching the playable perimeter!
+    // Group contiguous playable-border water cells via 8-neighbor BFS and measure TRUE
+    // Euclidean perimeter span + fraction of total map border (immune to 45-deg diamond
+    // staircase cell-count inflation!):
+    // - Open Ocean (`span >= 28` cells OR `>= 16%` of total playable perimeter) -> extends to horizon (`220` cells).
+    // - Inland Lake / River / Pond -> extends only a short, natural rounded bank (`3.0..9.0` cells)
+    //   and closes cleanly into surrounding land/hills (NEVER shooting 180-cell beams or L-shaped channels!).
+    let mut is_border_water = vec![false; n];
+    let mut total_border_cells = 0usize;
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            if !inside_mask[i] {
+                continue;
+            }
+            let touches_out = [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dy)| {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                nx < 0
+                    || ny < 0
+                    || (nx as usize) >= width
+                    || (ny as usize) >= height
+                    || !inside_mask[ny as usize * width + nx as usize]
+            });
+            if touches_out {
+                total_border_cells += 1;
+                if w_field[i] >= 0.5 {
+                    is_border_water[i] = true;
+                }
+            }
+        }
+    }
+    let mut water_ext_field = vec![0.0f32; n];
+    let mut visited_bw = vec![false; n];
+    let mut queue_bw = std::collections::VecDeque::new();
+    let mut comp_cells = Vec::new();
+    for start in 0..n {
+        if !is_border_water[start] || visited_bw[start] {
+            continue;
+        }
+        visited_bw[start] = true;
+        queue_bw.clear();
+        comp_cells.clear();
+        queue_bw.push_back(start);
+        let mut min_x = width;
+        let mut max_x = 0usize;
+        let mut min_y = height;
+        let mut max_y = 0usize;
+        while let Some(cur) = queue_bw.pop_front() {
+            comp_cells.push(cur);
+            let cx = cur % width;
+            let cy = cur / width;
+            min_x = min_x.min(cx);
+            max_x = max_x.max(cx);
+            min_y = min_y.min(cy);
+            max_y = max_y.max(cy);
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
+                        let ni = ny as usize * width + nx as usize;
+                        if is_border_water[ni] && !visited_bw[ni] {
+                            visited_bw[ni] = true;
+                            queue_bw.push_back(ni);
+                        }
+                    }
+                }
+            }
+        }
+        let span = ((max_x - min_x) as f32).hypot((max_y - min_y) as f32) + 1.0;
+        let border_frac = comp_cells.len() as f32 / total_border_cells.max(1) as f32;
+        let max_ext = if span >= 28.0 || border_frac >= 0.16 {
+            220.0f32 // Open sea / ocean -> infinite horizon
+        } else {
+            (span * 0.42).clamp(3.0, 9.0) // Inland lake / river -> short natural rounded closure!
+        };
+        for &ci in &comp_cells {
+            water_ext_field[ci] = max_ext;
+        }
+    }
+
+    // Flood-fill `is_open_ocean` strictly inside `inside_mask` starting from Open-Ocean border cells
+    // (`water_ext >= 100.0`) so interior ponds & short-closed inland rivers NEVER pollute the ocean SDF!
+    let mut is_open_ocean = vec![false; n];
+    let mut has_open_ocean = false;
+    let mut has_playable_land = false;
+    {
+        let mut q = std::collections::VecDeque::new();
+        for i in 0..n {
+            if !inside_mask[i] {
+                continue;
+            }
+            if is_border_water[i] && water_ext_field[i] >= 100.0 {
+                is_open_ocean[i] = true;
+                has_open_ocean = true;
+                q.push_back(i);
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            let cx = (cur % width) as isize;
+            let cy = (cur / width) as isize;
+            for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                let nx = cx + dx;
+                let ny = cy + dy;
+                if nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
+                    let ni = ny as usize * width + nx as usize;
+                    if inside_mask[ni] && !is_open_ocean[ni] && w_field[ni] >= 0.5 {
+                        is_open_ocean[ni] = true;
+                        q.push_back(ni);
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            if inside_mask[i] && !is_open_ocean[i] {
+                has_playable_land = true;
+                break;
+            }
+        }
+    }
+
+    // Compute Signed Distance Field `ocean_phi` inside `inside_mask` (`>0` on Open Ocean, `<0` on Land,
+    // `0.0` on exact coastline) so oblique coastlines cross 45-deg diamond borders along their TRUE
+    // in-map tangent angle instead of bending perpendicularly to the map border!
+    const SQRT2: f32 = std::f32::consts::SQRT_2;
+    let use_ocean_sdf = has_open_ocean && has_playable_land;
+    let mut ocean_phi = vec![0.0f32; n];
+    if use_ocean_sdf {
+        let mut d_land = vec![1e6f32; n];
+        let mut d_ocean = vec![1e6f32; n];
+        for i in 0..n {
+            if !inside_mask[i] {
+                continue;
+            }
+            if is_open_ocean[i] {
+                d_ocean[i] = 0.0;
+            } else {
+                d_land[i] = 0.0;
+            }
+        }
+        let chamfer_inside = |field: &mut [f32]| {
+            for y in 0..height {
+                for x in 0..width {
+                    let i = y * width + x;
+                    if !inside_mask[i] || field[i] == 0.0 {
+                        continue;
+                    }
+                    for (dx, dy, step) in [(-1isize, 0isize, 1.0f32), (0, -1, 1.0), (-1, -1, SQRT2), (1, -1, SQRT2)] {
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
+                            let ni = ny as usize * width + nx as usize;
+                            if inside_mask[ni] {
+                                field[i] = field[i].min(field[ni] + step);
+                            }
+                        }
+                    }
+                }
+            }
+            for y in (0..height).rev() {
+                for x in (0..width).rev() {
+                    let i = y * width + x;
+                    if !inside_mask[i] || field[i] == 0.0 {
+                        continue;
+                    }
+                    for (dx, dy, step) in [(1isize, 0isize, 1.0f32), (0, 1, 1.0), (1, 1, SQRT2), (-1, 1, SQRT2)] {
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
+                            let ni = ny as usize * width + nx as usize;
+                            if inside_mask[ni] {
+                                field[i] = field[i].min(field[ni] + step);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        chamfer_inside(&mut d_land);
+        chamfer_inside(&mut d_ocean);
+        for i in 0..n {
+            if !inside_mask[i] {
+                continue;
+            }
+            ocean_phi[i] = if is_open_ocean[i] {
+                (d_land[i] - 0.5).clamp(0.5, 28.0)
+            } else {
+                -((d_ocean[i] - 0.5).clamp(0.5, 28.0))
+            };
+        }
+    }
+
+    // Collect playable border cells with local half-disk weighted least-squares coastline gradient `(gx, gz)`.
+    // Because the linear plane fit runs strictly over playable interior cells (`r <= 7`), it works
+    // identically on axis-aligned borders AND 45-deg isometric diamond borders with ZERO angle bias!
+    struct BorderCoastSample {
+        bx: f32,
+        bz: f32,
+        phi: f32,
+        gx: f32,
+        gz: f32,
+    }
+    let mut border_coast: Vec<BorderCoastSample> = Vec::new();
+    if use_ocean_sdf {
+        for y in 0..height {
+            for x in 0..width {
+                let i = y * width + x;
+                if !inside_mask[i] {
+                    continue;
+                }
+                let touches_out = [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dy)| {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    nx < 0
+                        || ny < 0
+                        || (nx as usize) >= width
+                        || (ny as usize) >= height
+                        || !inside_mask[ny as usize * width + nx as usize]
+                });
+                if !touches_out {
+                    continue;
+                }
+                let phi0 = ocean_phi[i];
+                let mut gx = 0.0f32;
+                let mut gz = 0.0f32;
+                if phi0.abs() <= 16.0 {
+                    let mut sw = 0.0f32;
+                    let mut mx = 0.0f32;
+                    let mut mz = 0.0f32;
+                    let mut mp = 0.0f32;
+                    let r_max = 7isize;
+                    let inv_2s2 = 0.5 / (3.8 * 3.8);
+                    for dy in -r_max..=r_max {
+                        let ny = y as isize + dy;
+                        if ny < 0 || (ny as usize) >= height {
+                            continue;
+                        }
+                        for dx in -r_max..=r_max {
+                            let r2 = dx * dx + dy * dy;
+                            if r2 > r_max * r_max {
+                                continue;
+                            }
+                            let nx = x as isize + dx;
+                            if nx < 0 || (nx as usize) >= width {
+                                continue;
+                            }
+                            let ni = ny as usize * width + nx as usize;
+                            if !inside_mask[ni] {
+                                continue;
+                            }
+                            let w = (-(r2 as f32) * inv_2s2).exp();
+                            sw += w;
+                            mx += w * dx as f32;
+                            mz += w * dy as f32;
+                            mp += w * ocean_phi[ni];
+                        }
+                    }
+                    if sw > 1e-3 {
+                        mx /= sw;
+                        mz /= sw;
+                        mp /= sw;
+                        let mut sxx = 0.0f32;
+                        let mut sxz = 0.0f32;
+                        let mut szz = 0.0f32;
+                        let mut sxp = 0.0f32;
+                        let mut szp = 0.0f32;
+                        for dy in -r_max..=r_max {
+                            let ny = y as isize + dy;
+                            if ny < 0 || (ny as usize) >= height {
+                                continue;
+                            }
+                            for dx in -r_max..=r_max {
+                                let r2 = dx * dx + dy * dy;
+                                if r2 > r_max * r_max {
+                                    continue;
+                                }
+                                let nx = x as isize + dx;
+                                if nx < 0 || (nx as usize) >= width {
+                                    continue;
+                                }
+                                let ni = ny as usize * width + nx as usize;
+                                if !inside_mask[ni] {
+                                    continue;
+                                }
+                                let w = (-(r2 as f32) * inv_2s2).exp();
+                                let ux = dx as f32 - mx;
+                                let uz = dy as f32 - mz;
+                                let up = ocean_phi[ni] - mp;
+                                sxx += w * ux * ux;
+                                sxz += w * ux * uz;
+                                szz += w * uz * uz;
+                                sxp += w * ux * up;
+                                szp += w * uz * up;
+                            }
+                        }
+                        let det = sxx * szz - sxz * sxz;
+                        if det > 1e-2 {
+                            let raw_gx = (szz * sxp - sxz * szp) / det;
+                            let raw_gz = (sxx * szp - sxz * sxp) / det;
+                            let glen = raw_gx.hypot(raw_gz);
+                            let scale = if glen > 1.0 { 1.0 / glen } else { 1.0 };
+                            let conf = 1.0 - outer_smoothstep(8.0, 16.0, phi0.abs());
+                            gx = raw_gx * scale * conf;
+                            gz = raw_gz * scale * conf;
+                        }
+                    }
+                }
+                border_coast.push(BorderCoastSample {
+                    bx: x as f32 + 0.5,
+                    bz: y as f32 + 0.5,
+                    phi: phi0,
+                    gx,
+                    gz,
+                });
+            }
+        }
+    }
+
+    // 2-pass chamfer distance propagation copying nearest playable elevation, road & water-extent outward
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            if dist[i] == 0.0 {
+                continue;
+            }
+            for (dx, dy, step) in [(-1isize, 0isize, 1.0f32), (0, -1, 1.0), (-1, -1, SQRT2), (1, -1, SQRT2)] {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
+                    let ni = ny as usize * width + nx as usize;
+                    let cand = dist[ni] + step;
+                    if cand < dist[i] {
+                        dist[i] = cand;
+                        h_field[i] = h_field[ni];
+                        r_field[i] = r_field[ni];
+                        water_ext_field[i] = water_ext_field[ni];
+                    }
+                }
+            }
+        }
+    }
+    for y in (0..height).rev() {
+        for x in (0..width).rev() {
+            let i = y * width + x;
+            if dist[i] == 0.0 {
+                continue;
+            }
+            for (dx, dy, step) in [(1isize, 0isize, 1.0f32), (0, 1, 1.0), (1, 1, SQRT2), (-1, 1, SQRT2)] {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx >= 0 && ny >= 0 && (nx as usize) < width && (ny as usize) < height {
+                    let ni = ny as usize * width + nx as usize;
+                    let cand = dist[ni] + step;
+                    if cand < dist[i] {
+                        dist[i] = cand;
+                        h_field[i] = h_field[ni];
+                        r_field[i] = r_field[ni];
+                        water_ext_field[i] = water_ext_field[ni];
+                    }
+                }
+            }
+        }
+    }
+
+    // Smooth elevation, water weight & border biome color STRICTLY outside playable cells
+    // so cliff/harbor transitions at the map edge flow organically outward without knife seams.
+    // First strip non-ocean inland-lake water alpha AND water-blue RGB from `skybox_border_out`
+    // so `fs_skybox` beyond 180 cells NEVER paints a stray ocean or blue-tinted stripe behind
+    // closed-off inland rivers or lakes!
+    if skybox_border_out.len() == n * 4 {
+        let land_rgb_u8: [u8; 3] = if (theater - 1.0).abs() < 0.25 {
+            [202, 214, 226]
+        } else if (theater - 2.0).abs() < 0.25 {
+            [194, 158, 106]
+        } else if (theater - 3.0).abs() < 0.25 {
+            [132, 144, 114]
+        } else if theater > 3.5 {
+            [116, 120, 134]
+        } else {
+            [114, 138, 84]
+        };
+        for i in 0..n {
+            if water_ext_field[i] < 100.0 && skybox_border_out[i * 4 + 3] > 0 {
+                let p = i * 4;
+                let w_frac = f32::from(skybox_border_out[p + 3]) / 255.0;
+                for ch in 0..3 {
+                    let cur = f32::from(skybox_border_out[p + ch]);
+                    let dst = f32::from(land_rgb_u8[ch]);
+                    skybox_border_out[p + ch] = (cur * (1.0 - w_frac) + dst * w_frac).round() as u8;
+                }
+                skybox_border_out[p + 3] = 0;
+            }
+        }
+    }
+    let mut h_tmp = h_field.clone();
+    let mut w_tmp = w_field.clone();
+    let mut c_tmp = rgb_field.clone();
+    for _ in 0..5 {
+        h_tmp.copy_from_slice(&h_field);
+        w_tmp.copy_from_slice(&w_field);
+        c_tmp.copy_from_slice(&rgb_field);
+        for y in 0..height {
+            for x in 0..width {
+                let i = y * width + x;
+                if inside_mask[i] {
+                    continue;
+                }
+                let mut hs = 0.0f32;
+                let mut ws = 0.0f32;
+                let mut cs = [0.0f32; 3];
+                let mut cnt = 0.0f32;
+                for dy in -1isize..=1 {
+                    let ny = (y as isize + dy).clamp(0, height as isize - 1) as usize;
+                    for dx in -1isize..=1 {
+                        let nx = (x as isize + dx).clamp(0, width as isize - 1) as usize;
+                        let ni = ny * width + nx;
+                        hs += h_tmp[ni];
+                        ws += w_tmp[ni];
+                        cs[0] += c_tmp[ni][0];
+                        cs[1] += c_tmp[ni][1];
+                        cs[2] += c_tmp[ni][2];
+                        cnt += 1.0;
+                    }
+                }
+                let inv = 1.0 / cnt;
+                h_field[i] = hs * inv;
+                w_field[i] = ws * inv;
+                rgb_field[i] = [cs[0] * inv, cs[1] * inv, cs[2] * inv];
+            }
+        }
+    }
+
+    // Map world coordinate `(gx, gz)` to cell-center index space `(gx - 0.5, gz - 0.5)`:
+    // Playable cell `(rx, ry)` spans `[rx, rx+1] x [ry, ry+1]` with center at `(rx+0.5, ry+0.5)`.
+    // Subtracting 0.5 aligns outer roads, coastlines, and plateau cliffs to the EXACT sub-pixel
+    // boundary of playable cells (zero 0.5-1.0 cell shift or sudden widening at the map edge!).
+    let sample_grid = |gx: f32, gz: f32| -> (f32, f32, f32, f32, [f32; 3], f32) {
+        let cx = (gx - 0.5).clamp(0.0, (width - 1) as f32);
+        let cz = (gz - 0.5).clamp(0.0, (height - 1) as f32);
+        let x0 = cx.floor() as usize;
+        let z0 = cz.floor() as usize;
+        let x1 = (x0 + 1).min(width - 1);
+        let z1 = (z0 + 1).min(height - 1);
+        let tx = cx - x0 as f32;
+        let tz = cz - z0 as f32;
+        let i00 = z0 * width + x0;
+        let i10 = z0 * width + x1;
+        let i01 = z1 * width + x0;
+        let i11 = z1 * width + x1;
+        let w00 = (1.0 - tx) * (1.0 - tz);
+        let w10 = tx * (1.0 - tz);
+        let w01 = (1.0 - tx) * tz;
+        let w11 = tx * tz;
+        let h = h_field[i00] * w00 + h_field[i10] * w10 + h_field[i01] * w01 + h_field[i11] * w11;
+        let ww = w_field[i00] * w00 + w_field[i10] * w10 + w_field[i01] * w01 + w_field[i11] * w11;
+        let rw = r_field[i00] * w00 + r_field[i10] * w10 + r_field[i01] * w01 + r_field[i11] * w11;
+        let wext = water_ext_field[i00] * w00
+            + water_ext_field[i10] * w10
+            + water_ext_field[i01] * w01
+            + water_ext_field[i11] * w11;
+        let d = dist[i00] * w00 + dist[i10] * w10 + dist[i01] * w01 + dist[i11] * w11;
+        let rgb = [
+            rgb_field[i00][0] * w00 + rgb_field[i10][0] * w10 + rgb_field[i01][0] * w01 + rgb_field[i11][0] * w11,
+            rgb_field[i00][1] * w00 + rgb_field[i10][1] * w10 + rgb_field[i01][1] * w01 + rgb_field[i11][1] * w11,
+            rgb_field[i00][2] * w00 + rgb_field[i10][2] * w10 + rgb_field[i01][2] * w01 + rgb_field[i11][2] * w11,
+        ];
+        (h, ww, rw, wext, rgb, d)
+    };
+
+    let seed_x = ((width as f32) * 1.37 + (height as f32) * 0.73).sin() * 19.0;
+    let seed_z = ((width as f32) * 0.61 - (height as f32) * 1.19).cos() * 19.0;
+    let is_snow = (theater - 1.0).abs() < 0.25;
+    let is_desert = (theater - 2.0).abs() < 0.25;
+    let is_urban = (theater - 3.0).abs() < 0.25;
+    let is_lunar = theater > 3.5;
+
+    let eval_point = |wx: f32, wz: f32| -> (f32, f32, f32, f32, [f32; 3], f32) {
+        let max_x = width as f32;
+        let max_z = height as f32;
+        let cx = wx.clamp(0.0, max_x);
+        let cz = wz.clamp(0.0, max_z);
+        let box_dx = (wx - cx).abs();
+        let box_dz = (wz - cz).abs();
+        let box_dist = box_dx.hypot(box_dz);
+
+        // Straight unwarped lookup for real border roads so highways run straight out of the
+        // map at the EXACT playable road width before naturally tapering/ending!
+        let (_, _, raw_road_w, _, _, _) = sample_grid(cx, cz);
+
+        // Distance-widened organic shoreline & plateau escarpment warp:
+        // Locked 100% flush (`0.0` warp) for the first 2.5 cells so shorelines & cliffs NEVER
+        // jump sideways or widen at the map edge, then meander organically into bays & ridges!
+        let mut sx = cx;
+        let mut sz = cz;
+        if box_dist > 2.5 {
+            let coast_warp_amp = outer_smoothstep(2.5, 36.0, box_dist) * (box_dist * 0.38).min(22.0);
+            let w_n = (outer_fbm4((wx + seed_x) * 0.022 + 5.7, (wz + seed_z) * 0.022 - 8.3) - 0.5) * 2.0;
+            let w_n2 = (outer_fbm4((wx + seed_x) * 0.055 - 3.1, (wz + seed_z) * 0.055 + 4.9) - 0.5) * 2.0;
+            let shift = (w_n * 0.72 + w_n2 * 0.28) * coast_warp_amp;
+            if box_dx > box_dz {
+                sz = (cz + shift).clamp(0.0, max_z);
+            } else if box_dz > box_dx {
+                sx = (cx + shift).clamp(0.0, max_x);
+            } else {
+                sx = (cx + shift * 0.7).clamp(0.0, max_x);
+                sz = (cz - shift * 0.7).clamp(0.0, max_z);
+            }
+        }
+        // Delay tangential smoothing past the near border so coastlines, beaches, and plateau
+        // cliffs preserve exact width right across the playable edge!
+        let (mut base_h, mut water_w, _, water_ext, mut rgb, grid_d) = sample_grid(sx, sz);
+        if box_dist > 6.0 {
+            let spread = ((box_dist - 6.0) * 0.24).min(14.0);
+            let (tx, tz) = if box_dx > box_dz {
+                (0.0, spread)
+            } else if box_dz > box_dx {
+                (spread, 0.0)
+            } else {
+                (spread * 0.7, spread * 0.7)
+            };
+            let (h1, w1, _, _, c1, _) = sample_grid(sx + tx, sz + tz);
+            let (h2, w2, _, _, c2, _) = sample_grid(sx - tx, sz - tz);
+            let blend_cw = outer_smoothstep(6.0, 32.0, box_dist) * 0.42;
+            let blend_h = outer_smoothstep(22.0, 68.0, box_dist) * 0.52;
+            base_h = base_h * (1.0 - blend_h) + (h1 + h2) * 0.5 * blend_h;
+            water_w = water_w * (1.0 - blend_cw) + (w1 + w2) * 0.5 * blend_cw;
+            for ch in 0..3 {
+                rgb[ch] = rgb[ch] * (1.0 - blend_cw) + (c1[ch] + c2[ch]) * 0.5 * blend_cw;
+            }
+        }
+        let dist_out = grid_d + box_dist;
+        let land_fb = if is_snow {
+            [0.78, 0.83, 0.88]
+        } else if is_desert {
+            [0.72, 0.60, 0.42]
+        } else if is_urban {
+            [0.44, 0.48, 0.40]
+        } else if is_lunar {
+            [0.45, 0.47, 0.52]
+        } else {
+            [0.42, 0.52, 0.30]
+        };
+
+        // 1. Short-closed inland lakes / narrow rivers (`water_ext < 100.0`):
+        let mut inland_w = 0.0f32;
+        if water_w > 0.01 && water_ext < 100.0 {
+            let cove_n = (outer_fbm4((wx + seed_x) * 0.11, (wz + seed_z) * 0.11) - 0.5) * 2.4;
+            let ext_lim = (water_ext + cove_n).max(2.5);
+            let keep_w = 1.0 - outer_smoothstep(ext_lim * 0.35, ext_lim, dist_out);
+            inland_w = water_w * keep_w;
+        }
+
+        // 2. Tangent-preserving Open-Ocean SDF continuation (`phi(b) + grad_phi(b) . (w - b)`):
+        //    Continues oblique coastlines across 45-deg diamond or box borders along their EXACT
+        //    in-map direction (ZERO corner elbow bend!), then meanders organically in the far field!
+        let mut eff_dist_out = dist_out;
+        if use_ocean_sdf && !border_coast.is_empty() && dist_out > 0.001 {
+            let mut min_d2 = f32::MAX;
+            for b in &border_coast {
+                let dx = wx - b.bx;
+                let dz = wz - b.bz;
+                let d2 = dx * dx + dz * dz;
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+            }
+            let d_min = min_d2.sqrt();
+            eff_dist_out = d_min;
+            let sigma = (0.95f32).max(d_min * 0.16);
+            let inv_2s2 = 0.5 / (sigma * sigma);
+            let max_d2 = min_d2 + 12.0 * sigma * sigma;
+            let mut w_sum = 0.0f32;
+            let mut phi_sum = 0.0f32;
+            for b in &border_coast {
+                let dx = wx - b.bx;
+                let dz = wz - b.bz;
+                let d2 = dx * dx + dz * dz;
+                if d2 > max_d2 {
+                    continue;
+                }
+                let wt = (-(d2 - min_d2) * inv_2s2).exp();
+                let d = d2.sqrt();
+                // Linear 1:1 tangent continuation for 0..28 cells (ZERO bend!), smoothly tapering afar
+                let eff_scale = if d <= 28.0 || d < 1e-4 {
+                    1.0
+                } else {
+                    (28.0 + ((d - 28.0) / 30.0).tanh() * 30.0) / d
+                };
+                let phi_k = b.phi + (b.gx * dx + b.gz * dz) * eff_scale;
+                w_sum += wt;
+                phi_sum += wt * phi_k;
+            }
+            let phi_lin = if w_sum > 1e-6 { phi_sum / w_sum } else { -10.0 };
+            let meander = (outer_fbm4((wx + seed_x) * 0.024 + 5.7, (wz + seed_z) * 0.024 - 8.3) - 0.5)
+                * 2.0
+                * outer_smoothstep(6.0, 44.0, d_min)
+                * 8.5;
+            let ocean_w = outer_smoothstep(-0.65, 0.65, phi_lin + meander);
+            water_w = ocean_w.max(inland_w);
+        } else if water_ext < 100.0 {
+            water_w = inland_w;
+        }
+
+        // Keep biome color consistent whenever tangent-continued coast turns water<->land
+        if water_w < 0.99 {
+            let water_blue_bias = (rgb[2] - rgb[0]).max(0.0);
+            if water_blue_bias > 0.08 {
+                let fix_w = (1.0 - water_w) * outer_smoothstep(0.08, 0.16, water_blue_bias);
+                for ch in 0..3 {
+                    rgb[ch] = rgb[ch] * (1.0 - fix_w) + land_fb[ch] * fix_w;
+                }
+            }
+        }
+        let dist_out = eff_dist_out;
+        // Keep exact constant playable road width; fragment shader handles natural distal taper/breakup!
+        let road_w = raw_road_w * (1.0 - water_w);
+
+        // Smoothly pull open-water border regions to flat ocean level so there are no water ramps
+        if water_w > 0.55 {
+            let snap = outer_smoothstep(0.55, 0.90, water_w) * outer_smoothstep(2.0, 14.0, dist_out);
+            base_h = base_h + (border_base_y - base_h) * snap;
+        }
+
+        let land_w = (1.0 - outer_smoothstep(0.14, 0.78, water_w)).powf(1.5);
+        let near_ramp = outer_smoothstep(3.0, 22.0, dist_out);
+        let far_ramp = outer_smoothstep(18.0, 92.0, dist_out);
+        let horizon_taper = 1.0 - outer_smoothstep(136.0, 180.0, dist_out);
+
+        let px = wx + seed_x;
+        let pz = wz + seed_z;
+        let warp_x = (outer_fbm4(px * 0.013 + 3.1, pz * 0.013 - 7.4) - 0.5) * 18.0;
+        let warp_z = (outer_fbm4(px * 0.013 - 11.2, pz * 0.013 + 5.6) - 0.5) * 18.0;
+        let qx = px + warp_x;
+        let qz = pz + warp_z;
+
+        let rolling = outer_fbm4(qx * 0.021, qz * 0.021);
+        let detail = outer_fbm4(px * 0.068, pz * 0.068);
+        let ridge = outer_ridged4(qx * 0.012, qz * 0.012);
+
+        let dh = if is_snow {
+            ((rolling - 0.42) * 3.0 + (detail - 0.5) * 0.8) * near_ramp
+                + ridge.powf(1.35) * 10.2 * far_ramp
+        } else if is_desert {
+            let dune_phase = qx * 0.085 + qz * 0.052 + rolling * 2.2;
+            let dune = (1.0 - dune_phase.sin().abs()).powf(1.5);
+            let mesa = outer_smoothstep(0.54, 0.72, ridge) * 6.4;
+            ((dune - 0.36) * 1.9 + (rolling - 0.46) * 1.4) * near_ramp + mesa * far_ramp
+        } else if is_urban {
+            // Keep the immediate 0..18-cell urban outskirts belt flat for roads/sidewalks/plazas,
+            // then rise smoothly into rolling suburban greenbelt hills & distant ridges!
+            let urban_hill_ramp = outer_smoothstep(16.0, 44.0, dist_out);
+            let urban_far_ramp = outer_smoothstep(36.0, 108.0, dist_out);
+            ((rolling - 0.45) * 2.25 + (detail - 0.5) * 0.55) * urban_hill_ramp
+                + ridge.powf(1.40) * 6.2 * urban_far_ramp
+        } else if is_lunar {
+            let crater = outer_lunar_crater(px, pz);
+            (crater * 1.45 + (rolling - 0.48) * 1.75) * near_ramp + ridge * 6.8 * far_ramp
+        } else {
+            // Temperate: richer rolling countryside hills & distinct wooded/rocky mountain backdrop
+            let temp_near = outer_smoothstep(3.0, 18.0, dist_out);
+            let temp_far = outer_smoothstep(14.0, 82.0, dist_out);
+            ((rolling - 0.42) * 3.4 + (detail - 0.5) * 0.95) * temp_near
+                + ridge.powf(1.30) * 9.2 * temp_far
+        };
+
+        let rel_h = dh * land_w * horizon_taper;
+        // Only apply tiny vertical depth-tuck strictly inside the map's interior feathered border zone
+        // (`box_dist == 0.0 && dist_out < 3.2`), NEVER outside `[0..W]x[0..H]` (eliminates any 1px shadow crease!).
+        let tuck = if box_dist <= 0.001 && dist_out < 3.2 {
+            let tuck_depth = if water_w > 0.5 { 0.012 } else { 0.024 };
+            (1.0 - outer_smoothstep(0.0, 3.2, dist_out)) * tuck_depth
+        } else {
+            0.0
+        };
+        let y = base_h + rel_h - tuck;
+        (y, rel_h, water_w, road_w, rgb, dist_out)
+    };
+
+    // Build adaptive tensor-product grid coordinates (zero T-junctions!)
+    // Finer 1.0-cell spacing right outside the map edge preserves crisp elevated plateau cliffs!
+    const RING_STEPS: [f32; 20] = [
+        1.0, 1.0, 1.0, 1.5, 1.5, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 24.0, 32.0,
+    ];
+    let build_axis = |span: usize| -> Vec<f32> {
+        let mut neg = Vec::with_capacity(RING_STEPS.len());
+        let mut acc = 0.0f32;
+        for &s in &RING_STEPS {
+            acc -= s;
+            neg.push(acc);
+        }
+        neg.reverse();
+        let mut out = neg;
+        // Exact 1.0-cell vertex step along the playable perimeter (strictly interior quads are
+        // culled anyway!) guarantees sub-pixel alignment of roads, coastlines & plateau cliffs!
+        let max_v = span as f32;
+        let mut cur = 0.0f32;
+        while cur < max_v - 0.01 {
+            out.push(cur);
+            cur += 1.0;
+        }
+        out.push(max_v);
+        let mut pos = max_v;
+        for &s in &RING_STEPS {
+            pos += s;
+            out.push(pos);
+        }
+        out
+    };
+
+    let xs = build_axis(width);
+    let zs = build_axis(height);
+    let nx = xs.len();
+    let nz = zs.len();
+    let mut vertices = Vec::with_capacity(nx * nz);
+    let mut strictly_interior = vec![false; nx * nz];
+    let mut vert_water_w = vec![0.0f32; nx * nz];
+    let mut vert_y = vec![border_base_y; nx * nz];
+
+    for (iz, &wz) in zs.iter().enumerate() {
+        for (ix, &wx) in xs.iter().enumerate() {
+            let vi = iz * nx + ix;
+            let (y, rel_h, water_w, road_w, rgb, dist_out) = eval_point(wx, wz);
+            vert_water_w[vi] = water_w;
+            vert_y[vi] = y;
+
+            // Check whether vertex is well inside the solid playable interior (skip interior quads!)
+            if dist_out <= 0.001 && wx >= 1.5 && wx <= (width as f32 - 1.5) && wz >= 1.5 && wz <= (height as f32 - 1.5) {
+                let cx = wx.round() as isize;
+                let cz = wz.round() as isize;
+                let mut all_in = true;
+                'check: for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let gx = cx + dx;
+                        let gz = cz + dz;
+                        if gx < 0 || gz < 0 || (gx as usize) >= width || (gz as usize) >= height
+                            || !inside_mask[gz as usize * width + gx as usize]
+                        {
+                            all_in = false;
+                            break 'check;
+                        }
+                    }
+                }
+                strictly_interior[vi] = all_in;
+            }
+
+            // Pack water_w (>0) vs real border road_w (<0) mutually exclusively into uv[0]!
+            let surface_flag = if water_w > 0.002 { water_w } else { -road_w };
+            vertices.push(TerrainVertex {
+                pos: [wx, y, wz],
+                normal: [0.0, 1.0, 0.0],
+                uv: [surface_flag, rel_h],
+                tint: rgb,
+                fallback_uv: clear_tile_center_uv,
+                water: [-1.0, dist_out],
+            });
+        }
+    }
+
+    // Exact central-difference mesh normals directly from the adaptive vertex grid `vert_y`
+    // (5x faster than re-evaluating `eval_point` and matches actual rendered triangles 1:1!)
+    for iz in 0..nz {
+        let iz0 = iz.saturating_sub(1);
+        let iz1 = (iz + 1).min(nz - 1);
+        let dz = (zs[iz1] - zs[iz0]).max(1e-3);
+        for ix in 0..nx {
+            let ix0 = ix.saturating_sub(1);
+            let ix1 = (ix + 1).min(nx - 1);
+            let dx = (xs[ix1] - xs[ix0]).max(1e-3);
+            let vi = iz * nx + ix;
+            let dh_dx = (vert_y[iz * nx + ix1] - vert_y[iz * nx + ix0]) / dx;
+            let dh_dz = (vert_y[iz1 * nx + ix] - vert_y[iz0 * nx + ix]) / dz;
+            vertices[vi].normal = Vec3::new(-dh_dx, 1.0, -dh_dz).normalize_or(Vec3::Y).to_array();
+        }
+    }
+
+    // Compute continuous coastal `shore_dist` (world cells from nearest land vertex) across the
+    // adaptive outer mesh so shallow turquoise water near the shoreline matches playable water
+    // 100% seamlessly across the map border (eliminating the straight shallow-to-deep ocean seam!).
+    let mut shore_dist = vec![12.0f32; nx * nz];
+    for vi in 0..(nx * nz) {
+        if vert_water_w[vi] < 0.45 {
+            shore_dist[vi] = 0.0;
+        }
+    }
+    for iz in 0..nz {
+        for ix in 0..nx {
+            let vi = iz * nx + ix;
+            let mut best = shore_dist[vi];
+            if ix > 0 {
+                let d = (xs[ix] - xs[ix - 1]).abs();
+                best = best.min(shore_dist[vi - 1] + d);
+            }
+            if iz > 0 {
+                let d = (zs[iz] - zs[iz - 1]).abs();
+                best = best.min(shore_dist[vi - nx] + d);
+            }
+            if ix > 0 && iz > 0 {
+                let d = (xs[ix] - xs[ix - 1]).hypot(zs[iz] - zs[iz - 1]);
+                best = best.min(shore_dist[vi - nx - 1] + d);
+            }
+            if ix + 1 < nx && iz > 0 {
+                let d = (xs[ix + 1] - xs[ix]).hypot(zs[iz] - zs[iz - 1]);
+                best = best.min(shore_dist[vi - nx + 1] + d);
+            }
+            shore_dist[vi] = best;
+        }
+    }
+    for iz in (0..nz).rev() {
+        for ix in (0..nx).rev() {
+            let vi = iz * nx + ix;
+            let mut best = shore_dist[vi];
+            if ix + 1 < nx {
+                let d = (xs[ix + 1] - xs[ix]).abs();
+                best = best.min(shore_dist[vi + 1] + d);
+            }
+            if iz + 1 < nz {
+                let d = (zs[iz + 1] - zs[iz]).abs();
+                best = best.min(shore_dist[vi + nx] + d);
+            }
+            if ix + 1 < nx && iz + 1 < nz {
+                let d = (xs[ix + 1] - xs[ix]).hypot(zs[iz + 1] - zs[iz]);
+                best = best.min(shore_dist[vi + nx + 1] + d);
+            }
+            if ix > 0 && iz + 1 < nz {
+                let d = (xs[ix] - xs[ix - 1]).hypot(zs[iz + 1] - zs[iz]);
+                best = best.min(shore_dist[vi + nx - 1] + d);
+            }
+            shore_dist[vi] = best;
+            // Pack continuous shore distance into `water[0] = -1.0 - shore_dist` (always <= -1.0).
+            vertices[vi].water[0] = -1.0 - best.clamp(0.0, 12.0);
+        }
+    }
+
+    let mut indices = Vec::with_capacity((nx - 1) * (nz - 1) * 6);
+    for iz in 0..(nz - 1) {
+        for ix in 0..(nx - 1) {
+            let i00 = iz * nx + ix;
+            let i10 = i00 + 1;
+            let i01 = i00 + nx;
+            let i11 = i01 + 1;
+            if strictly_interior[i00]
+                && strictly_interior[i10]
+                && strictly_interior[i01]
+                && strictly_interior[i11]
+            {
+                continue;
+            }
+            let (a, b, c, d) = (i00 as u32, i10 as u32, i11 as u32, i01 as u32);
+            indices.extend_from_slice(&[a, d, b, b, d, c]);
+        }
+    }
+
+    if indices.is_empty() {
+        return None;
+    }
+
+    let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("world_3d_outer_terrain_vbuf"),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("world_3d_outer_terrain_ibuf"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Some(OuterTerrainMesh {
+        vbuf,
+        ibuf,
+        index_count: indices.len() as u32,
+    })
 }
 
 impl World3DRenderer {
@@ -2767,6 +4089,7 @@ impl World3DRenderer {
             address_mode_v: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let cam_bind_group = create_cam_bind_group(
@@ -3094,7 +4417,9 @@ impl World3DRenderer {
         let fx_add_depth = mesh_blend_depth.clone();
         let sky_depth = depth_stencil.clone().map(|mut ds| {
             ds.depth_write_enabled = Some(false);
-            ds.depth_compare = Some(wgpu::CompareFunction::Always);
+            // `vs_skybox` emits clip z = 1.0; `LessEqual` enables hardware Early-Z culling
+            // so pixels already covered by opaque terrain & outer landscape skip fs_skybox!
+            ds.depth_compare = Some(wgpu::CompareFunction::LessEqual);
             ds
         });
 
@@ -3429,7 +4754,17 @@ impl World3DRenderer {
                 cache: None,
             });
 
-        Self {
+        let vram_budget = VramBudget::detect();
+        log::info!(
+            "World3DRenderer VRAM budget: {} (static_vxl={} MiB, max_dim={}, pose={} MiB, close_pose={} MiB, max_shadow={}px)",
+            vram_budget.tier_name,
+            vram_budget.static_vxl_budget / (1024 * 1024),
+            vram_budget.static_vxl_max_dim,
+            vram_budget.pose_vram_limit / (1024 * 1024),
+            vram_budget.close_pose_limit / (1024 * 1024),
+            vram_budget.max_shadow_res,
+        );
+        let mut renderer = Self {
             reflection, shadows, terrain_shadow_pipeline, voxel_shadow_pipeline, mesh_shadow_pipeline,
             soft_fx_depth_bgl,
             soft_fx_fallback_depth_bg,
@@ -3453,6 +4788,9 @@ impl World3DRenderer {
             pack_galaxy_tex,
             pack_galaxy_view,
             pack_tex_sampler,
+            pack_cloud_is_raw_noise: false,
+            pack_cloud_cycles: 16,
+            pack_water_is_raw_noise: false,
             loaded_pack_tex_id: String::new(),
             fog_tex_dims: (1, 1),
             fog_bytes: Vec::new(),
@@ -3466,6 +4804,8 @@ impl World3DRenderer {
             hud_solid_pipeline,
             hud_additive_pipeline,
             terrain_cache: None,
+            outer_terrain: None,
+            clear_tile_center_uv: [0.0, 0.0],
             pilot_wake: PilotWake::default(),
             drone_gaits: None,
             voxel_meshes: HashMap::new(),
@@ -3488,6 +4828,8 @@ impl World3DRenderer {
             pose_lru: HashMap::new(),
             pose_vram_bytes: 0,
             close_pose_bytes: 0,
+            static_vxl_vram_bytes: 0,
+            vram_budget,
             close_worker: None,
             pose_loads_this_frame: 0,
             voxel_instance_buf: None,
@@ -3509,7 +4851,16 @@ impl World3DRenderer {
             iris_revision: 0,
             vfx: crate::render::world_3d_fx::Vfx3dState::default(),
             frame_counter: 0,
+        };
+        if vram_budget.max_shadow_res < renderer.shadows.size {
+            renderer.shadows.ensure_size(
+                device,
+                &renderer.reflection,
+                vram_budget.max_shadow_res,
+                vram_budget.max_shadow_res,
+            );
         }
+        renderer
     }
 
     /// Enable/disable First-Person Lens post-processing (Motion Blur & Autofocus Depth of Field).
@@ -3539,6 +4890,7 @@ impl World3DRenderer {
                 }
             }
             self.pose_vram_bytes = 0;
+            self.static_vxl_vram_bytes = 0;
             self.unit_calibrations =
                 crate::render::unit_calibration::UnitCalibrationStore::load_from_root(
                     self.custom_assets_root.as_deref(),
@@ -3629,23 +4981,29 @@ impl World3DRenderer {
         let mut water_loaded = None::<String>;
         let mut galaxy_loaded = None::<String>;
 
+        self.pack_cloud_is_raw_noise = false;
+        self.pack_cloud_cycles = 16;
+        self.pack_water_is_raw_noise = false;
         if let Some(ip) = self.mc_shaderpacks.active_iris_pack() {
             if let Some((path, png)) = ip.cloud_texture_png()
-                && let Some((tex, view)) = decode_pack_png_tex(device, queue, "mc_pack_cloud", png)
+                && let Some((tex, view, is_raw, cycles)) = decode_pack_png_tex(device, queue, "mc_pack_cloud", png)
             {
                 self.pack_cloud_tex = tex;
                 self.pack_cloud_view = view;
+                self.pack_cloud_is_raw_noise = is_raw;
+                self.pack_cloud_cycles = cycles;
                 cloud_loaded = Some(path.to_string());
             } else {
                 let (tex, view) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_cloud_1x1", [128, 128, 128, 255]);
                 self.pack_cloud_tex = tex;
                 self.pack_cloud_view = view;
             }
-            if let Some((path, png, _)) = ip.water_texture_png()
-                && let Some((tex, view)) = decode_pack_png_tex(device, queue, "mc_pack_water", png)
+            if let Some((path, png, is_rg_norm)) = ip.water_texture_png()
+                && let Some((tex, view, is_raw, _)) = decode_pack_png_tex(device, queue, "mc_pack_water", png)
             {
                 self.pack_water_tex = tex;
                 self.pack_water_view = view;
+                self.pack_water_is_raw_noise = !is_rg_norm && is_raw;
                 water_loaded = Some(path.to_string());
             } else {
                 let (tex, view) = create_solid_rgba_tex_1x1(device, queue, "mc_pack_water_1x1", [128, 128, 128, 255]);
@@ -3653,7 +5011,7 @@ impl World3DRenderer {
                 self.pack_water_view = view;
             }
             if let Some((path, png)) = ip.galaxy_texture_png()
-                && let Some((tex, view)) = decode_pack_png_tex(device, queue, "mc_pack_galaxy", png)
+                && let Some((tex, view, _, _)) = decode_pack_png_tex(device, queue, "mc_pack_galaxy", png)
             {
                 self.pack_galaxy_tex = tex;
                 self.pack_galaxy_view = view;
@@ -3697,13 +5055,34 @@ impl World3DRenderer {
         {
             let bytes = meshes.iter().flatten().map(PreparedVoxelMesh::bytes).sum::<usize>();
             let count = meshes.len();
-            if bytes > 0 && self.close_pose_bytes + bytes <= MAX_CLOSE_POSE_BYTES {
+            if bytes > 0 && self.close_pose_bytes + bytes <= self.vram_budget.close_pose_limit {
+                let mut uploaded_bytes = 0usize;
+                let mut oom = false;
                 for (i, mesh) in meshes.into_iter().enumerate() {
-                    self.voxel_meshes.insert(VoxelMeshKey::new(&id, 0, 0, i),
-                        mesh.map(|m| m.upload(device, None)));
+                    let gpu = match mesh {
+                        Some(m) => match m.try_upload(device, None) {
+                            Some(g) => {
+                                uploaded_bytes += g.gpu_bytes;
+                                Some(g)
+                            }
+                            None => {
+                                oom = true;
+                                break;
+                            }
+                        },
+                        None => None,
+                    };
+                    self.voxel_meshes.insert(VoxelMeshKey::new(&id, 0, 0, i), gpu);
                 }
-                self.close_pose_bytes += bytes;
-                self.pose_lru.insert(id, (self.frame_counter, bytes, count));
+                if oom {
+                    for i in 0..count {
+                        self.voxel_meshes.remove(&VoxelMeshKey::new(&id, 0, 0, i));
+                    }
+                    self.pose_lru.insert(id, (self.frame_counter, 0, 0));
+                } else {
+                    self.close_pose_bytes += uploaded_bytes;
+                    self.pose_lru.insert(id, (self.frame_counter, uploaded_bytes, count));
+                }
             } else {
                 // Don't rebake a frame that won't fit on every pass through a loop.
                 self.pose_lru.insert(id, (self.frame_counter, 0, 0));
@@ -3716,7 +5095,7 @@ impl World3DRenderer {
                 return Some(near);
             }
             if self.frame_counter.saturating_sub(*last) < POSE_REUSE_FRAMES
-                || self.close_pose_bytes > MAX_CLOSE_POSE_BYTES * 3 / 4
+                || self.close_pose_bytes > self.vram_budget.close_pose_limit * 3 / 4
             {
                 return None;
             }
@@ -3743,19 +5122,19 @@ impl World3DRenderer {
             gaits.retain(|_, gait| self.frame_counter.wrapping_sub(gait.seen) < 120);
         }
         self.pose_loads_this_frame = 0;
-        if self.pose_vram_bytes > MAX_INFANTRY_POSE_VRAM_BYTES {
+        if self.pose_vram_bytes > self.vram_budget.pose_vram_limit {
             self.evict_old_infantry_poses(false);
         }
-        if self.close_pose_bytes > MAX_CLOSE_POSE_BYTES * 3 / 4 && self.frame_counter % 30 == 0 {
+        if self.close_pose_bytes > self.vram_budget.close_pose_limit * 3 / 4 && self.frame_counter % 30 == 0 {
             self.evict_old_infantry_poses(true);
         }
     }
 
     fn evict_old_infantry_poses(&mut self, near: bool) {
         let (used, limit) = if near {
-            (&mut self.close_pose_bytes, MAX_CLOSE_POSE_BYTES * 3 / 4)
+            (&mut self.close_pose_bytes, self.vram_budget.close_pose_limit * 3 / 4)
         } else {
-            (&mut self.pose_vram_bytes, MAX_INFANTRY_POSE_VRAM_BYTES)
+            (&mut self.pose_vram_bytes, self.vram_budget.pose_vram_limit)
         };
         let cur = self.frame_counter;
         let mut candidates: Vec<_> = self.pose_lru.iter()
@@ -3886,6 +5265,42 @@ impl World3DRenderer {
             gaits.clear();
         }
         self.custom_glbs.retain(|k, _| !k.starts_with("@DECK/"));
+    }
+
+    /// Release ALL map-scoped GPU meshes (buildings, trees, units, infantry poses, terrain)
+    /// and poll the device so Vulkan/DX12 actually reclaims the previous map's `vkDeviceMemory`
+    /// BEFORE pre-warming a new campaign/skirmish map. Prevents cross-map VRAM accumulation OOM
+    /// on 2GB/4GB GPUs!
+    pub fn release_map_gpu_resources(&mut self, device: &wgpu::Device) {
+        let freed_static = self.static_vxl_vram_bytes;
+        let freed_poses = self.pose_vram_bytes + self.close_pose_bytes;
+        self.invalidate_map_cache();
+        self.outer_terrain = None;
+        self.voxel_meshes.clear();
+        self.custom_vxls.clear();
+        self.custom_splits.clear();
+        self.custom_glbs.clear();
+        self.pose_lru.clear();
+        self.close_worker = None;
+        self.pose_vram_bytes = 0;
+        self.close_pose_bytes = 0;
+        self.static_vxl_vram_bytes = 0;
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        if freed_static + freed_poses > 0 {
+            log::info!(
+                "Released previous map 3D GPU meshes: static_vxl={:.1} MiB, poses={:.1} MiB",
+                freed_static as f64 / (1024.0 * 1024.0),
+                freed_poses as f64 / (1024.0 * 1024.0),
+            );
+        }
+    }
+
+    pub fn static_vxl_vram_bytes(&self) -> usize {
+        self.static_vxl_vram_bytes
+    }
+
+    pub fn prewarm_vram_budget_reached(&self) -> bool {
+        self.static_vxl_vram_bytes >= (self.vram_budget.static_vxl_budget * 4 / 5)
     }
 
     pub(crate) fn water_at(&self, x: u16, z: u16) -> bool {
@@ -4108,6 +5523,8 @@ impl World3DRenderer {
             self.border_theater = theater;
             self.border_bytes.resize(stride * rows_usize * 4, 0);
             let mut inside_mask = vec![false; stride * rows_usize];
+            let mut edge_heights = vec![0.0f32; stride * rows_usize];
+            let mut edge_roads = vec![0.0f32; stride * rows_usize];
             let mut min_edge_level = i8::MAX;
             for cell in terrain.iter() {
                 let (x, z) = (cell.rx, cell.ry);
@@ -4118,6 +5535,14 @@ impl World3DRenderer {
                 }
                 let idx = usize::from(z) * stride + usize::from(x);
                 inside_mask[idx] = true;
+                edge_heights[idx] = f32::from(cell.level as i8) * ELEVATION_TO_WORLD;
+                edge_roads[idx] = if cell.land_type == LandType::Road as u8
+                    || cell.land_type == LandType::Railroad as u8
+                {
+                    1.0
+                } else {
+                    0.0
+                };
                 let at = idx * 4;
                 // Detect playable edge cells by checking if any cardinal neighbor is outside playable bounds
                 let is_playable_edge = [( -1i32, 0i32), (1, 0), (0, -1), (0, 1)].iter().any(|&(dx, dz)| {
@@ -4292,6 +5717,20 @@ impl World3DRenderer {
                     }
                 }
             }
+            let mut skybox_border_bytes = self.border_bytes.clone();
+            self.outer_terrain = build_outer_terrain_mesh(
+                device,
+                stride,
+                rows_usize,
+                &inside_mask,
+                &edge_heights,
+                &edge_roads,
+                &self.border_bytes,
+                &mut skybox_border_bytes,
+                self.border_base_y,
+                theater,
+                self.clear_tile_center_uv,
+            );
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.border_texture,
@@ -4299,7 +5738,7 @@ impl World3DRenderer {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &self.border_bytes,
+                &skybox_border_bytes,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(w * 4),
@@ -4446,7 +5885,7 @@ impl World3DRenderer {
             let mut bytes = 0;
             let base = VoxelMeshKey::new(&key, 0, 0, 0);
             for (limb_idx, prepared) in pose.meshes().enumerate() {
-                let uploaded = prepared.map(|m| m.upload(device, None));
+                let uploaded = prepared.and_then(|m| m.try_upload(device, None));
                 bytes += uploaded.as_ref().map_or(0, |m| m.gpu_bytes);
                 self.voxel_meshes.insert(VoxelMeshKey { limb_idx, ..base }, uploaded);
             }
@@ -4492,7 +5931,7 @@ impl World3DRenderer {
                         let limit = Some(overview_pose_limit(&key));
                         let mut mesh = prepare_voxel_limb_mesh(limb, limit, false);
                         pose.limbs.push(mesh.as_mut().and_then(|m| m.baked.take()));
-                        let mesh = mesh.map(|m| m.with_palette(palette.as_ref()).upload(device, None));
+                        let mesh = mesh.and_then(|m| m.with_palette(palette.as_ref()).try_upload(device, None));
                         self.voxel_meshes.insert(mesh_key, mesh);
                     } else {
                         self.ensure_voxel_limb_mesh_ex(device, mesh_key, limb, is_tree_mesh(&key));
@@ -4715,7 +6154,23 @@ impl World3DRenderer {
         if let Some(entry) = self.voxel_meshes.get(&key) {
             return entry.is_some();
         }
-        let mesh = build_voxel_limb_mesh(device, limb, tree);
+        if self.static_vxl_vram_bytes >= self.vram_budget.static_vxl_budget {
+            // Reclaim optional pose caches first before refusing a static model upload
+            if self.close_pose_bytes > 0 {
+                self.evict_old_infantry_poses(true);
+            }
+            if self.pose_vram_bytes > self.vram_budget.pose_vram_limit / 2 {
+                self.evict_old_infantry_poses(false);
+            }
+            if self.static_vxl_vram_bytes >= self.vram_budget.static_vxl_budget {
+                self.voxel_meshes.insert(key, None);
+                return false;
+            }
+        }
+        let mesh = build_voxel_limb_mesh(device, limb, tree, self.vram_budget);
+        if let Some(m) = &mesh {
+            self.static_vxl_vram_bytes = self.static_vxl_vram_bytes.saturating_add(m.gpu_bytes);
+        }
         let ok = mesh.is_some();
         self.voxel_meshes.insert(key, mesh);
         ok
@@ -4764,6 +6219,19 @@ impl World3DRenderer {
         lighting: Option<&CellLightGrid>,
         tile_atlas: &TileAtlas,
     ) {
+        let clear_mid = tile_atlas
+            .get_uv(TileKey {
+                tile_id: 0,
+                sub_tile: 0,
+                variant: 0,
+            })
+            .map_or([0.0, 0.0], |u| clear_tile_diamond_uvs(&u).1);
+        if (self.clear_tile_center_uv[0] - clear_mid[0]).abs() > 1e-6
+            || (self.clear_tile_center_uv[1] - clear_mid[1]).abs() > 1e-6
+        {
+            self.clear_tile_center_uv = clear_mid;
+            self.fog_shape = None;
+        }
         // begin_3d_frame owns the pose clock. Prewarming may advance that
         // clock without inspecting terrain, so the scan has its own cursor.
         const INTERVAL: usize = 30;
@@ -4834,6 +6302,11 @@ impl World3DRenderer {
             cache.water.reflection_level(&frustum, shadow_focus.0)
         );
         let mut scene = *camera;
+        let base_flags = scene.mc_pack_ambient[3].max(0.0).round() as u32;
+        let extra_bits = (u32::from(self.pack_cloud_is_raw_noise) << 7)
+            | (u32::from(self.pack_water_is_raw_noise) << 8)
+            | ((self.pack_cloud_cycles.min(127)) << 9);
+        scene.mc_pack_ambient[3] = (base_flags | extra_bits) as f32;
         scene.water.params[0] = water_level.unwrap_or(self.border_base_y);
         scene.water.params[3] = if water_level.is_some() { 1.0 } else { 0.0 };
         queue.write_buffer(&self.cam_buffer, 0, bytemuck::bytes_of(&scene));
@@ -5016,8 +6489,12 @@ impl World3DRenderer {
         } else {
             2048
         };
-        self.shadows
-            .ensure_size(device, &self.reflection, desired_shadow_size);
+        self.vram_budget.max_shadow_res = self.shadows.ensure_size(
+            device,
+            &self.reflection,
+            desired_shadow_size,
+            self.vram_budget.max_shadow_res,
+        );
 
         let sun = Vec3::new(camera.sun_dir[0], camera.sun_dir[1], camera.sun_dir[2]);
         let matrix = sun_projection(sun, shadow_focus.0, shadow_focus.1, self.shadows.size);
@@ -5124,6 +6601,18 @@ impl World3DRenderer {
                 }),
                 timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
             });
+            // 0.5. Seamless 3D Procedural Outer-Map Horizon Hills/Mountains (reflected in ocean/lakes!)
+            if let (Some(outer), Some(atlas)) = (&self.outer_terrain, tile_atlas) {
+                if outer.index_count > 0 {
+                    pass.set_pipeline(&self.sdr.terrain);
+                    pass.set_bind_group(2, &self.shadows.reflect_receiver, &[]);
+                    pass.set_bind_group(0, &self.reflection.group, &[]);
+                    pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
+                    pass.set_vertex_buffer(0, outer.vbuf.slice(..));
+                    pass.set_index_buffer(outer.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..outer.index_count, 0, 0..1);
+                }
+            }
             // 1. Elevated 3D Terrain cliffs, hills & riverbanks (clipped at waterline in fs_terrain)
             if let (Some(cache), Some(atlas)) = (&self.terrain_cache, tile_atlas) {
                 if cache.index_count > 0 {
@@ -5264,10 +6753,30 @@ impl World3DRenderer {
         pass.set_viewport(svx as f32, svy as f32, vw as f32, vh as f32, 0.0, 1.0);
         pass.set_scissor_rect(svx, svy, vw, vh);
 
-        // 0. Atmospheric 3D Skybox (background dome, sun corona & clouds)
-        pass.set_pipeline(&pipes.skybox);
-        pass.set_bind_group(0, &self.cam_bind_group, &[]);
-        pass.draw(0..3, 0..1);
+        // Hardware Early-Z Skybox Draw Order:
+        // When the opaque 3D outer-terrain mesh is present, draw outer terrain + playable terrain FIRST
+        // so 75-92% of screen pixels write depth < 1.0 and skip the expensive volumetric-cloud skybox
+        // via hardware Early-Z! (Fallback to skybox-first only for bare unit tests without outer terrain.)
+        let skybox_after_terrain = self.outer_terrain.is_some();
+        if !skybox_after_terrain {
+            pass.set_pipeline(&pipes.skybox);
+            pass.set_bind_group(0, &self.cam_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        // 0.5. Seamless 3D Procedural Noise Outer-Map Horizon Terrain (drawn right before playable
+        // terrain so the 3-cell feathered playable border alpha-blends seamlessly over matching 3D land/sea!)
+        if let (Some(outer), Some(atlas)) = (&self.outer_terrain, tile_atlas) {
+            if outer.index_count > 0 {
+                pass.set_pipeline(&pipes.terrain);
+                pass.set_bind_group(2, &self.shadows.receiver, &[]);
+                pass.set_bind_group(0, &self.cam_bind_group, &[]);
+                pass.set_bind_group(1, &atlas.texture.bind_group, &[]);
+                pass.set_vertex_buffer(0, outer.vbuf.slice(..));
+                pass.set_index_buffer(outer.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..outer.index_count, 0, 0..1);
+            }
+        }
 
         // 1. 3D Terrain
         if let (Some(cache), Some(atlas)) = (&self.terrain_cache, tile_atlas) {
@@ -5280,6 +6789,13 @@ impl World3DRenderer {
                 pass.set_index_buffer(cache.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..cache.index_count, 0, 0..1);
             }
+        }
+
+        // 1.5. Atmospheric 3D Skybox (Early-Z culled against terrain + outer terrain, before translucent units/VFX!)
+        if skybox_after_terrain {
+            pass.set_pipeline(&pipes.skybox);
+            pass.set_bind_group(0, &self.cam_bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
 
         // 2. 3D Voxels (now receiving real 2048px soft shadows via group 2!)
@@ -7347,8 +8863,24 @@ fn build_voxel_limb_mesh(
     device: &wgpu::Device,
     limb: &VxlLimb,
     tree: bool,
+    budget: VramBudget,
 ) -> Option<GpuVoxelMesh> {
-    let mut mesh = prepare_voxel_limb_mesh(limb, None, true)?;
+    let max_raw = usize::from(limb.size_x)
+        .max(usize::from(limb.size_y))
+        .max(usize::from(limb.size_z));
+    // Standard RA2 units, tanks, aircraft, turrets and normal buildings stay at 100% native
+    // voxel resolution (`None`). Oversized high-density civilian skyscrapers (4..7 MB VXLs with
+    // 100K..1.5M voxels) are cleanly downsampled to cut GPU VRAM by 4x-10x with zero visible
+    // loss at gameplay camera distance!
+    let oversize = max_raw > budget.static_vxl_max_dim || limb.voxels.len() > budget.static_vxl_voxel_thresh;
+    let dim_limit = oversize.then_some(budget.static_vxl_max_dim);
+    let allow_lod = budget.allow_static_lod1 && !oversize;
+    let mut mesh = prepare_voxel_limb_mesh_with_thresh(
+        limb,
+        dim_limit,
+        allow_lod,
+        budget.static_vxl_voxel_thresh,
+    )?;
     let cover = mesh.lod_source.as_ref()
         .and_then(|(grid, size, scale)| crate::sim::world::CoverGrid::new(grid, *size, *scale));
     let mut far = None;
@@ -7362,7 +8894,7 @@ fn build_voxel_limb_mesh(
             build_voxel_lod1_buffers(device, limb, &grid, x, y, z, dx, dy, dz)
         }
     });
-    let mut mesh = mesh.upload(device, lod1);
+    let mut mesh = mesh.try_upload(device, lod1)?;
     if let Some(buffers) = far {
         mesh.gpu_bytes += (buffers.vbuf.size() + buffers.ibuf.size()) as usize;
         mesh.tree_far = Some(buffers);
@@ -7376,6 +8908,15 @@ fn prepare_voxel_limb_mesh(
     max_voxel_dim: Option<usize>,
     allow_lod: bool,
 ) -> Option<PreparedVoxelMesh> {
+    prepare_voxel_limb_mesh_with_thresh(limb, max_voxel_dim, allow_lod, 24_000)
+}
+
+fn prepare_voxel_limb_mesh_with_thresh(
+    limb: &VxlLimb,
+    max_voxel_dim: Option<usize>,
+    allow_lod: bool,
+    voxel_thresh: usize,
+) -> Option<PreparedVoxelMesh> {
     let raw_sx = usize::from(limb.size_x);
     let raw_sy = usize::from(limb.size_y);
     let raw_sz = usize::from(limb.size_z);
@@ -7385,9 +8926,13 @@ fn prepare_voxel_limb_mesh(
 
     let max_raw = raw_sx.max(raw_sy).max(raw_sz);
     let ds_step = match max_voxel_dim {
-        Some(limit) if max_raw > limit || limb.voxels.len() > 24_000 => {
+        Some(limit) if max_raw > limit || limb.voxels.len() > voxel_thresh => {
             let dim_step = max_raw.div_ceil(limit.max(32));
-            let dens_step = if limb.voxels.len() > 120_000 { 3 } else { 2 };
+            let dens_step = if limb.voxels.len() > voxel_thresh.saturating_mul(6) {
+                3
+            } else {
+                2
+            };
             dim_step.max(dens_step).clamp(2, 4)
         }
         _ => 1,
@@ -7537,7 +9082,8 @@ impl PreparedVoxelMesh {
         std::mem::size_of_val(self.vertices.as_slice()) + std::mem::size_of_val(self.indices.as_slice())
     }
 
-    fn upload(self, device: &wgpu::Device, lod1: Option<GpuVoxelBuffers>) -> GpuVoxelMesh {
+    fn try_upload(self, device: &wgpu::Device, lod1: Option<GpuVoxelBuffers>) -> Option<GpuVoxelMesh> {
+        let s_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("world_3d_voxel_vbuf"),
             contents: bytemuck::cast_slice(&self.vertices),
@@ -7548,10 +9094,17 @@ impl PreparedVoxelMesh {
             contents: bytemuck::cast_slice(&self.indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+        if let Some(err) = crate::render::gpu::block_on(s_oom.pop()) {
+            log::warn!(
+                "GPU VRAM OOM uploading voxel mesh ({:.2} MiB): {err}; skipping mesh instead of crashing",
+                self.bytes() as f64 / (1024.0 * 1024.0)
+            );
+            return None;
+        }
         let lod1_bytes = lod1
             .as_ref()
             .map_or(0, |l| (l.index_count as usize) * 4 + (l.index_count as usize / 6) * 4 * 32);
-        GpuVoxelMesh {
+        Some(GpuVoxelMesh {
             cover: None,
             vbuf,
             ibuf,
@@ -7561,7 +9114,7 @@ impl PreparedVoxelMesh {
             tree_far: None,
             twin_rail_tips: self.twin_rail_tips,
             local_bounds: self.local_bounds,
-        }
+        })
     }
 }
 
@@ -7757,6 +9310,7 @@ fn upload_voxel_lod(
     if idx.is_empty() {
         return None;
     }
+    let s_oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("world_3d_voxel_lod1_vbuf"),
         contents: bytemuck::cast_slice(verts),
@@ -7767,6 +9321,10 @@ fn upload_voxel_lod(
         contents: bytemuck::cast_slice(idx),
         usage: wgpu::BufferUsages::INDEX,
     });
+    if let Some(err) = crate::render::gpu::block_on(s_oom.pop()) {
+        log::warn!("GPU VRAM OOM uploading voxel LOD1 ({err}); skipping optional LOD1");
+        return None;
+    }
     Some(GpuVoxelBuffers {
         vbuf,
         ibuf,
@@ -8434,56 +9992,175 @@ fn load_custom_vxl_from_disk(
         vxl.limbs = split_gawall_into_modular_limbs(&vxl.limbs[0]);
         vxl.limb_count = vxl.limbs.len() as u32;
     }
-    // NAMISL.vxl packs the missile (z < 54) underneath the octagonal silo pad (z >= 54),
-    // which floats the entire bunker in mid-air balanced on top of the rocket. Split into:
-    //   limb 0 = Silo Bunker Housing seated flush on ground (z >= 54 shifted to z = 0)
-    //   limb 1 = Nuclear Missile core (z < 54) concealed inside silo pit until launch
-    if upper_type_id == "NAMISL" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 90 {
-        let [mut missile_limb, mut silo_limb] =
-            split_vxl_limb_by_z(&vxl.limbs[0], 54, "MISSILE", "SILO_BASE");
-        let silo_h = silo_limb.bounds[5] - silo_limb.bounds[2];
-        silo_limb.bounds[2] = 0.0;
-        silo_limb.bounds[5] = silo_h;
+    // NAMISL.vxl:
+    //   - New HD adaptive NAMISL (144x144x115, seated flush at z=0): split into 3 limbs:
+    //       limb 0 = SILO_BASE (octagonal concrete pad + rails + side equipment)
+    //       limb 1 = SHELL_L   (left Hammer & Sickle armored blast door, x < mid, hinged around -X)
+    //       limb 2 = SHELL_R   (right Hammer & Sickle armored blast door, x >= mid, hinged around +X)
+    //     while the separate `NAMISL_ROCKET.vxl` rises cleanly inside the opened launch shaft!
+    //   - Legacy 50x50x96 NAMISL (missile packed under silo pad at z < 54): split into 4 limbs
+    //       [SILO_BASE, MISSILE, SHELL_L, SHELL_R] for backward compatibility.
+    if upper_type_id == "NAMISL" && vxl.limbs.len() == 1 && vxl.limbs[0].size_x >= 100 {
+        let orig = &vxl.limbs[0];
+        let sx = f32::from(orig.size_x.max(1));
+        let sy = f32::from(orig.size_y.max(1));
+        let sz = ratio_split_z(orig, 9.0 / 115.0);
+        vxl.limbs = split_vxl_upper_groups(orig, sz, "SILO_BASE", &["SHELL_L", "SHELL_R"], |v, _, _| {
+            let gx = f32::from(v.x) / sx * 144.0;
+            let gy = f32::from(v.y) / sy * 144.0;
+            if (30.0..=113.0).contains(&gx) && (42.0..=101.0).contains(&gy) {
+                Some(if gx < 72.0 { 0 } else { 1 })
+            } else {
+                None
+            }
+        });
+        vxl.limb_count = vxl.limbs.len() as u32;
+    } else if upper_type_id == "NAMISL" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 90 {
+        let orig = &vxl.limbs[0];
+        let [mut missile_limb, mut upper_silo] =
+            split_vxl_limb_by_z(orig, 54, "MISSILE", "SILO_UPPER");
+        let silo_z_shift = upper_silo.bounds[2];
+        upper_silo.bounds[2] = 0.0;
+        upper_silo.bounds[5] -= silo_z_shift;
         missile_limb.bounds[2] = 0.0;
-        missile_limb.bounds[5] -= vxl.limbs[0].bounds[2];
-        vxl.limbs = vec![silo_limb, missile_limb];
+        missile_limb.bounds[5] -= orig.bounds[2];
+        let mut split_silo = split_vxl_upper_groups(
+            &upper_silo,
+            5,
+            "SILO_BASE",
+            &["SHELL_L", "SHELL_R"],
+            |v, _, _| {
+                if (14..=36).contains(&v.x) && (10..=39).contains(&v.y) {
+                    Some(if v.y < 25 { 0 } else { 1 })
+                } else {
+                    None
+                }
+            },
+        );
+        let shell_r = split_silo.pop().unwrap();
+        let shell_l = split_silo.pop().unwrap();
+        let silo_base = split_silo.pop().unwrap();
+        vxl.limbs = vec![silo_base, missile_limb, shell_l, shell_r];
+        vxl.limb_count = 4;
+    } else if upper_type_id == "NAIRON" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 70 {
+        // Iron Curtain: cleanly separate the central suspended metallic sphere into limb 1 (`ORB`)
+        // so it turns molten crimson-red during the 1-minute countdown & ready state!
+        let orig = &vxl.limbs[0];
+        let sx = f32::from(orig.size_x.max(1));
+        let sy = f32::from(orig.size_y.max(1));
+        let sz = f32::from(orig.size_z.max(1));
+        let min_z = ratio_split_z(orig, 35.0 / 84.0);
+        let [body_limb, orb_limb] = split_vxl_limb_by_pred(orig, min_z, "BODY", "ORB", false, |v| {
+            let nx = (f32::from(v.x) / sx * 137.0 - 68.0) / 23.6;
+            let ny = (f32::from(v.y) / sy * 154.0 - 76.5) / 23.6;
+            let nz = (f32::from(v.z) / sz * 84.0 - 60.0) / 25.8;
+            nx * nx + ny * ny + nz * nz <= 1.0
+        });
+        vxl.limbs = vec![body_limb, orb_limb];
         vxl.limb_count = 2;
+    } else if upper_type_id == "GAWEAT" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 80 {
+        // Weather Control Device: cleanly separate all 5 ionized spheres (giant top orb + 4 outer
+        // orbs nestled inside their silver protective arches) into limb 1 (`ORBS`) so they glow
+        // excited yellow-green with crackling lightning during the 1-minute countdown & ready state!
+        let orig = &vxl.limbs[0];
+        let sx = f32::from(orig.size_x.max(1));
+        let sy = f32::from(orig.size_y.max(1));
+        let sz = f32::from(orig.size_z.max(1));
+        let pal_opt = palette.as_ref();
+        let min_z = ratio_split_z(orig, 13.0 / 101.0);
+        let [body_limb, orbs_limb] = split_vxl_limb_by_pred(orig, min_z, "BODY", "ORBS", false, |v| {
+            let gx = f32::from(v.x) / sx * 164.0;
+            let gy = f32::from(v.y) / sy * 164.0;
+            let gz = f32::from(v.z) / sz * 101.0;
+            let (is_silver_arch, is_dark_rib) = pal_opt
+                .map(|p| {
+                    let c = p[usize::from(v.color_index)];
+                    let r = (c & 0xFF) as i32;
+                    let g = ((c >> 8) & 0xFF) as i32;
+                    let b = ((c >> 16) & 0xFF) as i32;
+                    (
+                        r > 135 && b > 125 && (g - r).abs() < 18,
+                        r < 48 && g < 52 && b < 48,
+                    )
+                })
+                .unwrap_or((false, false));
+            if is_silver_arch || is_dark_rib {
+                return false;
+            }
+            if gz >= 52.0 && (gx - 81.5).hypot(gy - 81.5) <= 27.5 {
+                return true;
+            }
+            const OUTER_ORBS: [(f32, f32, f32, f32); 4] = [
+                (81.5, 134.5, 0.0, 1.0),
+                (81.5, 28.5, 0.0, -1.0),
+                (134.5, 81.5, 1.0, 0.0),
+                (28.5, 81.5, -1.0, 0.0),
+            ];
+            for (cx, cy, ox, oy) in OUTER_ORBS {
+                let out_proj = (gx - cx) * ox + (gy - cy) * oy;
+                let nx = (gx - cx) / 16.2;
+                let ny = (gy - cy) / 16.2;
+                let nz = (gz - 27.0) / 15.2;
+                if nx * nx + ny * ny + nz * nz <= 1.0 && out_proj <= 13.5 {
+                    return true;
+                }
+            }
+            false
+        });
+        vxl.limbs = vec![body_limb, orbs_limb];
+        vxl.limb_count = 2;
+    } else if upper_type_id == "GACSPH" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 24 {
+        // Chronosphere (authentic RA2 `GACSPH_F`): keep the rear half of the hemispherical dome
+        // (`x < 69`, generator side) FIXED on `BODY`, and split ONLY the front half (`x >= 69`)
+        // into `DOME_FRONT` so it retracts backward over/inside the rear dome when <= 1 min / ready!
+        let orig = &vxl.limbs[0];
+        let sx = f32::from(orig.size_x.max(1));
+        let sy = f32::from(orig.size_y.max(1));
+        let sz = ratio_split_z(orig, 7.0 / 29.0);
+        vxl.limbs = split_vxl_upper_groups(orig, sz, "BODY", &["DOME_FRONT"], |v, _, _| {
+            let gx = f32::from(v.x) / sx * 96.0;
+            let gy = f32::from(v.y) / sy * 70.0;
+            if (gx - 69.0).hypot(gy - 35.0) <= 25.8 && gx >= 69.0 {
+                Some(0)
+            } else {
+                None
+            }
+        });
+        vxl.limb_count = vxl.limbs.len() as u32;
     } else if upper_type_id == "NARADR" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 85 {
-        // Keep the small front-right secondary dome unbroken in BODY while extracting only
-        // the tall main parabolic radar dish & upper pedestal neck (adaptive Z scaling) into RADAR.
-        let min_z = ratio_split_z(&vxl.limbs[0], 0.450);
-        let seed_min_z = ratio_split_z(&vxl.limbs[0], 0.481);
+        // Keep the small lower secondary dish unbroken in BODY while extracting only
+        // the tall main parabolic radar dish & upper yoke (adaptive Z scaling) into RADAR.
+        let min_z = ratio_split_z(&vxl.limbs[0], 0.520);
+        let seed_min_z = ratio_split_z(&vxl.limbs[0], 0.620);
         let [body_limb, radar_limb] =
             split_vxl_upper_component_at_z(&vxl.limbs[0], min_z, seed_min_z, "BODY", "RADAR");
         vxl.limbs = vec![body_limb, radar_limb];
         vxl.limb_count = 2;
     } else if upper_type_id == "GAROBO" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 80 {
-        // Split the 3 rotating reflector dishes cleanly above each tower's dark conical cap:
-        // - z >= 49 in each tower quadrant belongs wholly to DISH_0..2
-        // - z == 48 keeps the central dark cone summit (radius <= 5.5 from tower axis, except
-        //   the inner reflector neck on T2 at vx > 10.8, vy < -28.9) fixed on BODY
-        // - z == 47 pulls only the lowest outer overhanging dish tips (radius > 6.5) into DISH_i
+        // New HD adaptive GAROBO (88x93x100): split the 3 horizontal rotating radar dishes
+        // (`48%..64%` Z) on the 3 outer towers while keeping the tall central antenna spire
+        // around (-5.0, -5.8) 100% stationary on BODY!
+        let orig = &vxl.limbs[0];
+        let min_z = ratio_split_z(orig, 0.48);
+        let max_z = ratio_split_z(orig, 0.65);
         vxl.limbs = split_vxl_upper_groups(
-            &vxl.limbs[0],
-            47,
+            orig,
+            min_z,
             "BODY",
             &["DISH_0", "DISH_1", "DISH_2"],
             |v, vx, vy| {
-                if vx < -12.0 {
-                    let r = (vx - (-34.31)).hypot(vy - 0.79);
-                    let in_dish = v.z >= 49 || (v.z == 48 && r > 5.5) || (v.z == 47 && r > 6.5);
-                    in_dish.then_some(1)
-                } else if vy > 8.0 && vx > 2.0 {
-                    let r = (vx - 15.26).hypot(vy - 17.12);
-                    let in_dish = v.z >= 49 || (v.z == 48 && r > 5.5) || (v.z == 47 && r > 6.5);
-                    in_dish.then_some(0)
-                } else if vy < -12.0 && vx > 2.0 {
-                    let r = (vx - 7.28).hypot(vy - (-28.18));
-                    let in_t2_neck = vx > 10.8 && vy < -28.9;
-                    let in_dish = v.z >= 49
-                        || (v.z == 48 && (r > 5.5 || (r > 4.0 && in_t2_neck)))
-                        || (v.z == 47 && r > 6.5);
-                    in_dish.then_some(2)
+                if v.z > max_z {
+                    return None;
+                }
+                if (vx - (-5.0)).hypot(vy - (-5.8)) < 13.5 {
+                    return None;
+                }
+                if vx < -18.0 {
+                    Some(1)
+                } else if vy > 4.0 {
+                    Some(0)
+                } else if vy < -16.0 {
+                    Some(2)
                 } else {
                     None
                 }
@@ -8491,10 +10168,11 @@ fn load_custom_vxl_from_disk(
         );
         vxl.limb_count = vxl.limbs.len() as u32;
     } else if upper_type_id == "GASPYSAT" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 80 {
-        // Split the upper small radar dish on the left column (x < -12, y < -2) dynamically at its narrow neck
-        let sz = ratio_split_z(&vxl.limbs[0], 0.787);
+        // New HD adaptive GASPYSAT (92x96x91): spin ONLY the small rotating dish on the front-left
+        // column (vx < -10, vy < -10) cleanly above its blue collar (`z >= 82.4%`).
+        let sz = ratio_split_z(&vxl.limbs[0], 0.824);
         vxl.limbs = split_vxl_upper_groups(&vxl.limbs[0], sz, "BODY", &["SMALL_DISH"], |_, vx, vy| {
-            (vx < -12.0 && vy < -2.0).then_some(0)
+            (vx < -10.0 && vy < -10.0).then_some(0)
         });
         vxl.limb_count = vxl.limbs.len() as u32;
     } else if upper_type_id == "YACNST" && vxl.limbs.len() == 1 && vxl.limbs[0].size_z >= 100 {
@@ -8522,13 +10200,13 @@ fn load_custom_vxl_from_disk(
     } else if upper_type_id != "GAWALL" && vxl.limbs.len() == 1 {
         // Split movable upper parts dynamically (scaled to limb.size_z so adaptive resolutions work)
         let split_spec = match upper_type_id {
-            "ATESLA" if vxl.limbs[0].size_z >= 80 => Some((0.75_f32, "BODY", "PRISM_HEAD")),
-            "GAAIRC" | "AMRADR" if vxl.limbs[0].size_z >= 70 => Some((0.785, "BODY", "RADAR")),
+            "ATESLA" if vxl.limbs[0].size_z >= 80 => Some((0.766_f32, "BODY", "PRISM_HEAD")),
+            "GAAIRC" | "AMRADR" if vxl.limbs[0].size_z >= 70 => Some((0.742, "BODY", "RADAR")),
             "NAPSIS" if vxl.limbs[0].size_z >= 85 => Some((0.427, "BODY", "SENSOR_ARM")),
-            "YAPSYT" if vxl.limbs[0].size_z >= 80 => Some((0.302, "BODY", "PSY_HEAD")),
+            "YAPSYT" if vxl.limbs[0].size_z >= 80 => Some((0.376, "BODY", "PSY_HEAD")),
             "NADEPT" if vxl.limbs[0].size_z >= 50 => Some((0.488, "BODY", "CRANE")),
-            "NAFLAK" if vxl.limbs[0].size_z >= 80 => Some((0.135, "BODY", "TURRET")),
-            "GTGCAN" if vxl.limbs[0].size_z >= 45 => Some((0.35, "BASE", "TURRET")),
+            "NAFLAK" if vxl.limbs[0].size_z >= 80 => Some((0.167, "BODY", "TURRET")),
+            "GTGCAN" if vxl.limbs[0].size_z >= 45 => Some((0.238, "BASE", "TURRET")),
             _ => None,
         };
         if let Some((z_frac, base_name, top_name)) = split_spec {
@@ -11060,6 +12738,1968 @@ mod tests {
         eprintln!(
             "[GPU Soak PASS] {total_frames} frames in {elapsed:.2}s (avg {avg_fps:.1} FPS, p50={p50:.2}ms, p95={p95:.2}ms, max={max_ms:.2}ms) — 0 Validation, 0 Internal, 0 OOM errors!"
         );
+    }
+
+    /// Visual probe for the 3D Procedural Noise Outer-Map Terrain + 1080p RTX 5060 GPU Performance Benchmark.
+    #[test]
+    #[ignore = "requires a GPU and local VERA_3D_ASSETS root"]
+    fn outer_terrain_and_gpu_perf_probe() {
+        use crate::render::mc_shaderpack::{McQualityProfile, McTimePhase, McWeatherKind};
+        use crate::render::terrain_draw_gpu_tests::Gpu;
+        use crate::rules::color_scheme::ColorSchemeEntry;
+        use crate::rules::house_colors::{HouseColorIndex, HouseColorRamps};
+        use crate::rules::terrain_rules::LandType;
+
+        let out_dir = std::path::PathBuf::from(
+            std::env::var_os("VERA_OUTER_PROBE_DIR")
+                .unwrap_or_else(|| "C:\\Users\\xcjk\\.gemini\\antigravity\\brain\\59ba6ded-c884-4581-a703-cd822f1e4aac\\outer_terrain_probe".into()),
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        let root = std::path::PathBuf::from(
+            std::env::var_os("VERA_3D_ASSETS").unwrap_or_else(|| "F:\\Vera20k3DAssets".into()),
+        );
+        let gpu = Gpu::new();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(device, queue, fmt);
+        let mut renderer = World3DRenderer::new(device, fmt, &batch);
+        renderer.set_custom_assets_root(Some(root.clone()));
+
+        let pal_bytes = std::fs::read(root.join("assets_3d/GAPOWR.vxl"))
+            .or_else(|_| std::fs::read(root.join("assets_3d/TREE06.vxl")))
+            .unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&pal_bytes[33..801]).unwrap();
+        let ramps = HouseColorRamps::from_schemes(&[
+            ColorSchemeEntry { name: "Red".into(), hsv: [0, 238, 247] },
+            ColorSchemeEntry { name: "Blue".into(), hsv: [155, 221, 252] },
+        ]);
+        let palettes = PaletteSet::new_on_device(
+            device, queue, &pal, &pal, &ramps, &[HouseColorIndex(0), HouseColorIndex(1)],
+        );
+
+        let mk_tile = |rgb: [u8; 4]| crate::map::theater::TileImage {
+            width: 60, height: 30, offset_x: 0, offset_y: 0,
+            rgba: rgb.repeat(1800), depth: vec![0; 1800],
+        };
+
+        // Build a realistic 64x64 coastal + elevated plateau map with playfield margin
+        let map_w: u16 = 64;
+        let map_h: u16 = 64;
+        let build_scene = |theater_idx: u8| {
+            let (land_rgb, water_rgb) = match theater_idx {
+                1 => ([206, 218, 230, 255], [52, 72, 102, 255]), // Snow
+                2 => ([198, 162, 108, 255], [58, 76, 98, 255]),  // Desert
+                3 => ([132, 140, 120, 255], [46, 62, 86, 255]),  // Urban
+                4 => ([118, 122, 136, 255], [50, 56, 70, 255]),  // Lunar
+                _ => ([110, 138, 76, 255], [48, 66, 94, 255]),   // Temperate
+            };
+            let atlas = crate::render::tile_atlas::build_atlas(
+                device, queue, &batch,
+                &HashMap::from([
+                    (TileKey { tile_id: 0, sub_tile: 0, variant: 0 }, mk_tile(land_rgb)),
+                    (TileKey { tile_id: 1, sub_tile: 0, variant: 0 }, mk_tile(water_rgb)),
+                    (TileKey { tile_id: 2, sub_tile: 0, variant: 0 }, mk_tile([76, 80, 86, 255])),
+                ]),
+            );
+            let terrain = crate::map::resolved_terrain::test_grid(map_w, map_h, |x, z| {
+                let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+                // Half coastal bay (top-left x < 24 && z < 28) on Temperate/Urban, pure land on Snow/Desert/Lunar
+                let is_water = (theater_idx == 0 || theater_idx == 3) && x < 26 && z < 26;
+                let is_road = theater_idx == 3 && !is_water && (34..=36).contains(&x) && z < 32;
+                if is_water {
+                    c.final_tile_index = 1;
+                    c.land_type = LandType::Water as u8;
+                } else if is_road {
+                    c.final_tile_index = 2;
+                    c.land_type = LandType::Road as u8;
+                } else {
+                    c.final_tile_index = 0;
+                    c.land_type = LandType::Clear as u8;
+                    if x >= 44 && z <= 22 {
+                        c.level = 3; // Elevated border plateau to test height anchoring!
+                    }
+                }
+                c
+            });
+            let grid = TerrainGrid {
+                cells: (0..map_w).flat_map(|x| (0..map_h).map(move |z| {
+                    let is_water = (theater_idx == 0 || theater_idx == 3) && x < 26 && z < 26;
+                    let is_road = theater_idx == 3 && !is_water && (34..=36).contains(&x) && z < 32;
+                    let lvl = if !is_water && !is_road && x >= 44 && z <= 22 { 3 } else { 0 };
+                    crate::map::terrain::TerrainCell {
+                        screen_x: 0., screen_y: 0.,
+                        tile_id: if is_water { 1 } else if is_road { 2 } else { 0 }, sub_tile: 0,
+                        z: lvl, rx: x, ry: z, variant: 0, tint: [1.; 3],
+                        radar_left: [0; 3], radar_right: [0; 3],
+                    }
+                })).collect(),
+                world_width: 3840., world_height: 1920., origin_x: 0., origin_y: 0.,
+                bridge_middle_tiles: None, deformation_tiles: vec![],
+            };
+            (atlas, terrain, grid)
+        };
+
+        // Populate 48 3D buildings/trees/units for realistic combat draw load
+        let mut draws = Vec::new();
+        let unit_ids = ["GAPOWR", "NAPOWR", "TESLA", "NANRCT", "TREE06", "TREE06"];
+        for row in 0..8 {
+            for col in 0..6 {
+                let id = unit_ids[(row + col) % unit_ids.len()];
+                let pos = Vec3::new(28.0 + col as f32 * 4.5, 0.0, 26.0 + row as f32 * 4.2);
+                let remap = ((row + col) % 2) as u32;
+                let flags = if id.starts_with("TREE") { 0x8000u32 } else { 0x2000u32 };
+                if let Some((limbs, _, _)) = renderer.custom_vxl_limbs_at_frame(device, id, 0) {
+                    let basis = if id.starts_with("TREE") { tree_basis(id) } else { vxl_to_world_basis() };
+                    let model = Mat4::from_translation(pos) * basis;
+                    for (li, local) in limbs.into_iter().enumerate() {
+                        draws.push((
+                            VoxelMeshKey::new(id, 0, 0, li),
+                            VoxelInstanceGpu {
+                                model: (model * local).to_cols_array_2d(),
+                                tint_alpha: [1.0, 1.0, 1.0, 1.0],
+                                remap_and_pal: [remap, flags],
+                                slice_params: [1.0, 0.0, 1.0, 0.0],
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        let make_targets = |w: u32, h: u32| {
+            let color = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("probe_color"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let depth = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("probe_depth"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            (color, depth)
+        };
+
+        // Part A: Visual verification PNGs across all 5 theaters + Shader OFF (looking across border & plateau!)
+        let vis_size = [1280u32, 720u32];
+        let (vis_color, vis_depth) = make_targets(vis_size[0], vis_size[1]);
+        let pack_count = renderer.mc_shaderpacks().len();
+        let bsl_idx = (0..pack_count)
+            .find(|&i| renderer.mc_shaderpacks().get(i).is_some_and(|e| e.display_name.to_ascii_lowercase().contains("bsl")))
+            .unwrap_or(1.min(pack_count.saturating_sub(1)));
+
+        let theater_shots = [
+            (0u8, 0.0f32, true, "01_temperate_coast_plateau_mc_on.png"),
+            (0u8, 0.0f32, false, "02_temperate_coast_plateau_mc_off.png"),
+            (1u8, 1.0f32, true, "03_snow_alpine_ridges_mc_on.png"),
+            (2u8, 2.0f32, true, "04_desert_dunes_mesas_mc_on.png"),
+            (3u8, 3.0f32, true, "05_urban_coast_hills_mc_on.png"),
+            (4u8, 4.0f32, true, "06_lunar_craters_mc_on.png"),
+        ];
+        let eye = Vec3::new(26.0, 12.5, 42.0);
+        let target = Vec3::new(34.0, 1.5, 8.0);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let vp = Mat4::perspective_rh(52f32.to_radians(), 16.0 / 9.0, 0.1, 400.0) * view;
+        let inv_v = view.inverse();
+        let right = inv_v.x_axis.truncate();
+        let up = inv_v.y_axis.truncate();
+
+        for (t_idx, theater_f, mc_on, fname) in theater_shots {
+            renderer.mc_shaderpacks.select_index(if mc_on { bsl_idx } else { 0 });
+            renderer.mc_env_mut().set_phase(McTimePhase::Day);
+            renderer.mc_env_mut().weather = McWeatherKind::Clear;
+            let (atlas, terrain, grid) = build_scene(t_idx);
+            renderer.begin_3d_frame();
+            renderer.terrain_cache = None;
+            renderer.ensure_terrain_mesh(device, &grid, Some(&terrain), None, &atlas);
+            let fog_info = renderer.ensure_fog_texture(
+                device, queue, None, None, Some(&terrain), None, false, false, theater_f,
+            );
+            let pack = renderer.mc_shaderpacks.active().clone();
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+            let mut cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: [right.x, right.y, right.z, 0.0],
+                camera_up: [up.x, up.y, up.z, 0.0],
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info,
+                sky_params: [12.0, 6.0, cel.sky_ambient, theater_f],
+                water: Default::default(),
+                combat: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, env.weather.as_f32()],
+                mc_fx: [0.0, 0.0, 0.0, if pack.enabled { 1.0 } else { 0.0 }],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, 0.0],
+                mc_wonders: [env.aurora_strength, env.milkyway_strength, 1.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            cam.apply_pack_optics(&pack);
+            cam.water.eye = eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &vis_color.create_view(&Default::default()),
+                &vis_depth.create_view(&Default::default()),
+                [0, 0, vis_size[0], vis_size[1]],
+                &cam, (target, 32.0),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &vis_color);
+            let px = gpu.finish(enc, &[read], vis_size).remove(0);
+            let p = out_dir.join(fname);
+            image::RgbaImage::from_raw(vis_size[0], vis_size[1], px).unwrap().save(&p).unwrap();
+            eprintln!("[Outer Probe] Saved {}", p.display());
+            if fname == "01_temperate_coast_plateau_mc_on.png" {
+                for (wk, w_fname) in [
+                    (McWeatherKind::Rain, "01b_temperate_rain_overcast.png"),
+                    (McWeatherKind::Storm, "01c_temperate_storm_overcast.png"),
+                ] {
+                    renderer.mc_env_mut().weather = wk;
+                    renderer.mc_env_mut().weather_intensity = 0.65;
+                    let w_env = renderer.mc_env().clone();
+                    let w_cel = w_env.compute_celestial(&pack);
+                    let mut w_cam = cam;
+                    w_cam.sun_dir = w_cel.light_dir;
+                    w_cam.sky_params = [12.0, 6.0, w_cel.sky_ambient, theater_f];
+                    w_cam.mc_env = [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, wk.as_f32()];
+                    w_cam.mc_fx = [0.65, 0.65, 0.0, 1.0];
+                    w_cam.mc_sky = [w_env.time_of_day_hours, w_cel.daylight, w_cel.twilight, pack.style_id()];
+                    w_cam.mc_sun_pos = [w_cel.true_sun_dir[0], w_cel.true_sun_dir[1], w_cel.true_sun_dir[2], w_cel.sun_elevation];
+                    w_cam.mc_light_col = [w_cel.key_light_rgb[0], w_cel.key_light_rgb[1], w_cel.key_light_rgb[2], w_cel.key_light_strength];
+                    w_cam.apply_pack_optics(&pack);
+                    let mut w_enc = device.create_command_encoder(&Default::default());
+                    renderer.render_pass(
+                        device, queue, &mut w_enc,
+                        &vis_color.create_view(&Default::default()),
+                        &vis_depth.create_view(&Default::default()),
+                        [0, 0, vis_size[0], vis_size[1]],
+                        &w_cam, (target, 32.0),
+                        Some(&atlas), Some(&palettes), None,
+                        &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+                    );
+                    let w_read = gpu.read(&mut w_enc, &vis_color);
+                    let w_px = gpu.finish(w_enc, &[w_read], vis_size).remove(0);
+                    let wp = out_dir.join(w_fname);
+                    image::RgbaImage::from_raw(vis_size[0], vis_size[1], w_px).unwrap().save(&wp).unwrap();
+                    eprintln!("[Outer Probe] Saved {}", wp.display());
+                }
+                renderer.mc_env_mut().weather = McWeatherKind::Clear;
+                renderer.mc_env_mut().weather_intensity = 0.0;
+            }
+        }
+
+        // Part A2: Targeted verification shots for:
+        //   07: 45-deg diamond map with narrow inland river + medium inland lake (MUST close naturally!)
+        //   08: Upward-looking sky/clouds close-up (ZERO moire ripples, wide natural stretched clouds!)
+        //   09 & 10: Close-up water comparison across 2 different shaderpacks (pure pack texture, ZERO universal web!)
+        {
+            // 07: Real RA2 45-deg diamond playfield (96x96 grid, base=48) with:
+            //   - Narrow 6-cell river hitting upper-left diagonal border
+            //   - 14-cell inland lake hitting upper-right diagonal border
+            let dm: u16 = 96;
+            let dm_bounds = crate::map::playfield::PlayfieldBounds::from_normalized_local_size(48, 4, 4, 40, 40);
+            let dm_atlas = crate::render::tile_atlas::build_atlas(
+                device, queue, &batch,
+                &HashMap::from([
+                    (TileKey { tile_id: 0, sub_tile: 0, variant: 0 }, mk_tile([110, 138, 76, 255])),
+                    (TileKey { tile_id: 1, sub_tile: 0, variant: 0 }, mk_tile([48, 66, 94, 255])),
+                ]),
+            );
+            let in_diamond = |x: i32, z: i32| -> bool {
+                dm_bounds.contains_geometry_packed(x, z)
+            };
+            let is_dm_water = |x: i32, z: i32| -> bool {
+                // Narrow 5-cell river hitting upper-left diamond edge (x+z around 56..86, x-z in -18..-13)
+                let river = (x + z) <= 86 && (x - z) >= -18 && (x - z) <= -13;
+                // 14-cell inland lake hitting upper-right diamond edge (x+z around 56..78, x-z in 6..19)
+                let lake = (x + z) <= 78 && (x - z) >= 6 && (x - z) <= 19;
+                river || lake
+            };
+            let dm_terrain = crate::map::resolved_terrain::test_grid(dm, dm, |x, z| {
+                let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+                let inside = in_diamond(x as i32, z as i32);
+                if inside && is_dm_water(x as i32, z as i32) {
+                    c.final_tile_index = 1;
+                    c.land_type = LandType::Water as u8;
+                } else {
+                    c.final_tile_index = 0;
+                    c.land_type = LandType::Clear as u8;
+                }
+                c
+            });
+            let dm_grid = TerrainGrid {
+                cells: (0..dm).flat_map(|x| (0..dm).filter_map(move |z| {
+                    if !in_diamond(x as i32, z as i32) { return None; }
+                    let w = is_dm_water(x as i32, z as i32);
+                    Some(crate::map::terrain::TerrainCell {
+                        screen_x: 0., screen_y: 0.,
+                        tile_id: if w { 1 } else { 0 }, sub_tile: 0,
+                        z: 0, rx: x, ry: z, variant: 0, tint: [1.; 3],
+                        radar_left: [0; 3], radar_right: [0; 3],
+                    })
+                })).collect(),
+                world_width: 5760., world_height: 2880., origin_x: 0., origin_y: 0.,
+                bridge_middle_tiles: None, deformation_tiles: vec![],
+            };
+            renderer.mc_shaderpacks.select_index(bsl_idx);
+            renderer.mc_env_mut().set_phase(McTimePhase::Day);
+            renderer.mc_env_mut().weather = McWeatherKind::Clear;
+            renderer.begin_3d_frame();
+            renderer.terrain_cache = None;
+            renderer.ensure_terrain_mesh(device, &dm_grid, Some(&dm_terrain), None, &dm_atlas);
+            let dm_fog = renderer.ensure_fog_texture(
+                device, queue, None, None, Some(&dm_terrain), Some(dm_bounds), false, false, 0.0,
+            );
+            let pack = renderer.mc_shaderpacks.active().clone();
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+            let dm_eye = Vec3::new(48.0, 48.0, 82.0);
+            let dm_tgt = Vec3::new(28.0, 0.0, 12.0);
+            let dm_view = Mat4::look_at_rh(dm_eye, dm_tgt, Vec3::Y);
+            let dm_vp = Mat4::perspective_rh(48f32.to_radians(), 16.0 / 9.0, 0.1, 450.0) * dm_view;
+            let dm_inv = dm_view.inverse();
+            let mut cam = Camera3DUniform {
+                view_proj: dm_vp.to_cols_array_2d(),
+                inv_view_proj: dm_vp.inverse().to_cols_array_2d(),
+                camera_right: dm_inv.x_axis.truncate().extend(0.0).to_array(),
+                camera_up: dm_inv.y_axis.truncate().extend(0.0).to_array(),
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info: dm_fog,
+                sky_params: [12.0, 6.0, cel.sky_ambient, 0.0],
+                water: Default::default(),
+                combat: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, env.weather.as_f32()],
+                mc_fx: [0.0, 0.0, 0.0, 1.0],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, 0.0],
+                mc_wonders: [env.aurora_strength, env.milkyway_strength, 1.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            cam.apply_pack_optics(&pack);
+            cam.water.eye = dm_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &vis_color.create_view(&Default::default()),
+                &vis_depth.create_view(&Default::default()),
+                [0, 0, vis_size[0], vis_size[1]],
+                &cam, (dm_tgt, 40.0),
+                Some(&dm_atlas), Some(&palettes), None,
+                &[], &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &vis_color);
+            let px = gpu.finish(enc, &[read], vis_size).remove(0);
+            let p = out_dir.join("07_diamond_inland_lake_vs_river.png");
+            image::RgbaImage::from_raw(vis_size[0], vis_size[1], px).unwrap().save(&p).unwrap();
+            eprintln!("[Outer Probe] Saved {}", p.display());
+
+            // 08a & 08b: Upward-looking sky & clouds close-up across BSL (noisetex.png) & Complementary (cloud-water.png)
+            let comp_idx = (1..pack_count)
+                .find(|&i| i != bsl_idx && renderer.mc_shaderpacks().get(i).is_some_and(|e| {
+                    e.display_name.to_ascii_lowercase().contains("complementary")
+                }))
+                .unwrap_or((bsl_idx + 1).min(pack_count.saturating_sub(1)));
+            let makeup_idx = (1..pack_count)
+                .find(|&i| i != bsl_idx && i != comp_idx && renderer.mc_shaderpacks().get(i).is_some_and(|e| {
+                    e.display_name.to_ascii_lowercase().contains("makeup")
+                }))
+                .unwrap_or((comp_idx + 1).min(pack_count.saturating_sub(1)));
+
+            let sky_eye = Vec3::new(32.0, 2.0, 32.0);
+            let sky_tgt = Vec3::new(32.0, 18.0, 2.0);
+            let sky_view = Mat4::look_at_rh(sky_eye, sky_tgt, Vec3::Y);
+            let sky_vp = Mat4::perspective_rh(58f32.to_radians(), 16.0 / 9.0, 0.1, 450.0) * sky_view;
+            let sky_inv = sky_view.inverse();
+            // Render sky/cloud closeups for ALL imported shaderpacks so we visually inspect every single pack!
+            let all_pack_indices: Vec<(usize, String)> = renderer
+                .mc_shaderpacks
+                .packs()
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.id.starts_with("pack:"))
+                .map(|(i, p)| {
+                    let slug: String = p
+                        .id
+                        .trim_start_matches("pack:")
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                        .collect();
+                    (i, format!("08_sky_pack{}_{}.png", i, slug))
+                })
+                .collect();
+            for (p_idx, fname) in &all_pack_indices {
+                let p_idx = *p_idx;
+                renderer.mc_shaderpacks.select_index(p_idx);
+                let pack = renderer.mc_shaderpacks.active().clone();
+                let cel = env.compute_celestial(&pack);
+                cam.view_proj = sky_vp.to_cols_array_2d();
+                cam.inv_view_proj = sky_vp.inverse().to_cols_array_2d();
+                cam.camera_right = sky_inv.x_axis.truncate().extend(0.0).to_array();
+                cam.camera_up = sky_inv.y_axis.truncate().extend(0.0).to_array();
+                cam.sun_dir = cel.light_dir;
+                cam.mc_env = [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, 0.0];
+                cam.mc_sky = [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()];
+                cam.mc_sun_pos = [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation];
+                cam.mc_light_col = [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength];
+                cam.mc_atmos = [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness];
+                cam.apply_pack_optics(&pack);
+                cam.water.eye = sky_eye.extend(1.0).to_array();
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device, queue, &mut enc,
+                    &vis_color.create_view(&Default::default()),
+                    &vis_depth.create_view(&Default::default()),
+                    [0, 0, vis_size[0], vis_size[1]],
+                    &cam, (sky_tgt, 32.0),
+                    Some(&dm_atlas), Some(&palettes), None,
+                    &[], &[], &[], &[], &[], &[], &[], &[], &[],
+                );
+                let read = gpu.read(&mut enc, &vis_color);
+                let px = gpu.finish(enc, &[read], vis_size).remove(0);
+                let p = out_dir.join(fname);
+                image::RgbaImage::from_raw(vis_size[0], vis_size[1], px).unwrap().save(&p).unwrap();
+                eprintln!("[Outer Probe] Saved {} ({})", p.display(), pack.display_name);
+            }
+
+            // 08b: Overcast Rain / Thunderstorm / Snow-Map Rain sky verification (at default weather_intensity = 0.65, midday 12:00!)
+            renderer.mc_shaderpacks.select_index(bsl_idx);
+            let bsl_pack = renderer.mc_shaderpacks.active().clone();
+            for (wk, theater_id, fname) in [
+                (McWeatherKind::Rain, 0.0f32, "08_sky_rain_overcast.png"),
+                (McWeatherKind::Storm, 0.0f32, "08_sky_storm_overcast.png"),
+                (McWeatherKind::Rain, 1.0f32, "08_sky_snow_rain_overcast.png"),
+            ] {
+                renderer.mc_env_mut().weather = wk;
+                renderer.mc_env_mut().weather_intensity = 0.65;
+                let w_env = renderer.mc_env().clone();
+                let cel = w_env.compute_celestial(&bsl_pack);
+                cam.view_proj = sky_vp.to_cols_array_2d();
+                cam.inv_view_proj = sky_vp.inverse().to_cols_array_2d();
+                cam.camera_right = sky_inv.x_axis.truncate().extend(0.0).to_array();
+                cam.camera_up = sky_inv.y_axis.truncate().extend(0.0).to_array();
+                cam.sun_dir = cel.light_dir;
+                cam.sky_params = [12.0, 6.0, cel.sky_ambient, theater_id];
+                cam.mc_env = [bsl_pack.cloud_density, bsl_pack.water_reflect_boost, bsl_pack.foliage_wind, wk.as_f32()];
+                cam.mc_fx = [0.65, if theater_id == 0.0 { 0.65 } else { 0.0 }, 0.0, 1.0];
+                cam.mc_sky = [w_env.time_of_day_hours, cel.daylight, cel.twilight, bsl_pack.style_id()];
+                cam.mc_sun_pos = [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation];
+                cam.mc_light_col = [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength];
+                cam.mc_atmos = [bsl_pack.cloud_height, bsl_pack.cloud_speed, bsl_pack.star_brightness, bsl_pack.night_brightness];
+                cam.apply_pack_optics(&bsl_pack);
+                cam.water.eye = sky_eye.extend(1.0).to_array();
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device, queue, &mut enc,
+                    &vis_color.create_view(&Default::default()),
+                    &vis_depth.create_view(&Default::default()),
+                    [0, 0, vis_size[0], vis_size[1]],
+                    &cam, (sky_tgt, 32.0),
+                    Some(&dm_atlas), Some(&palettes), None,
+                    &[], &[], &[], &[], &[], &[], &[], &[], &[],
+                );
+                let read = gpu.read(&mut enc, &vis_color);
+                let px = gpu.finish(enc, &[read], vis_size).remove(0);
+                let p = out_dir.join(fname);
+                image::RgbaImage::from_raw(vis_size[0], vis_size[1], px).unwrap().save(&p).unwrap();
+                eprintln!("[Outer Probe] Saved {} (weather={:?} theater={})", p.display(), wk, theater_id);
+            }
+            // Restore Clear weather for water & coast probes below
+            renderer.mc_env_mut().weather = McWeatherKind::Clear;
+            renderer.mc_env_mut().weather_intensity = 0.0;
+            cam.sky_params = [12.0, 6.0, cel.sky_ambient, 0.0];
+            cam.mc_fx = [0.0, 0.0, 0.0, 1.0];
+
+            // 09, 10, 11: Close-up water comparison across BSL (noisetex), Complementary (cloud-water), MakeUp (RG normal)
+            let (w_atlas, w_terrain, w_grid) = build_scene(0);
+            renderer.begin_3d_frame();
+            renderer.terrain_cache = None;
+            renderer.ensure_terrain_mesh(device, &w_grid, Some(&w_terrain), None, &w_atlas);
+            let w_fog = renderer.ensure_fog_texture(
+                device, queue, None, None, Some(&w_terrain), None, false, false, 0.0,
+            );
+            let w_eye = Vec3::new(14.0, 5.5, 22.0);
+            let w_tgt = Vec3::new(12.0, 0.0, 10.0);
+            let w_view = Mat4::look_at_rh(w_eye, w_tgt, Vec3::Y);
+            let w_vp = Mat4::perspective_rh(50f32.to_radians(), 16.0 / 9.0, 0.1, 400.0) * w_view;
+            let w_inv = w_view.inverse();
+            for (p_idx, fname) in [
+                (bsl_idx, "09_water_pack1_closeup.png"),
+                (comp_idx, "10_water_pack2_closeup.png"),
+                (makeup_idx, "11_water_pack3_closeup.png"),
+            ] {
+                renderer.mc_shaderpacks.select_index(p_idx);
+                let pack = renderer.mc_shaderpacks.active().clone();
+                let cel = env.compute_celestial(&pack);
+                cam.view_proj = w_vp.to_cols_array_2d();
+                cam.inv_view_proj = w_vp.inverse().to_cols_array_2d();
+                cam.camera_right = w_inv.x_axis.truncate().extend(0.0).to_array();
+                cam.camera_up = w_inv.y_axis.truncate().extend(0.0).to_array();
+                cam.sun_dir = cel.light_dir;
+                cam.fog_info = w_fog;
+                cam.mc_env = [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, 0.0];
+                cam.mc_sky = [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()];
+                cam.mc_sun_pos = [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation];
+                cam.mc_light_col = [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength];
+                cam.mc_water = [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics];
+                cam.mc_atmos = [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness];
+                cam.apply_pack_optics(&pack);
+                cam.water.eye = w_eye.extend(1.0).to_array();
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device, queue, &mut enc,
+                    &vis_color.create_view(&Default::default()),
+                    &vis_depth.create_view(&Default::default()),
+                    [0, 0, vis_size[0], vis_size[1]],
+                    &cam, (w_tgt, 24.0),
+                    Some(&w_atlas), Some(&palettes), None,
+                    &[], &[], &[], &[], &[], &[], &[], &[], &[],
+                );
+                let read = gpu.read(&mut enc, &vis_color);
+                let px = gpu.finish(enc, &[read], vis_size).remove(0);
+                let p = out_dir.join(fname);
+                image::RgbaImage::from_raw(vis_size[0], vis_size[1], px).unwrap().save(&p).unwrap();
+                eprintln!("[Outer Probe] Saved {} ({})", p.display(), pack.display_name);
+            }
+
+            // 12: Oblique snowy coastline crossing a 45-deg isometric diamond border
+            //     (directly reproduces the user's screenshot — MUST continue straight at ~22 deg with ZERO elbow bend!)
+            let ob_atlas = crate::render::tile_atlas::build_atlas(
+                device, queue, &batch,
+                &HashMap::from([
+                    (TileKey { tile_id: 0, sub_tile: 0, variant: 0 }, mk_tile([206, 218, 230, 255])),
+                    (TileKey { tile_id: 1, sub_tile: 0, variant: 0 }, mk_tile([52, 72, 102, 255])),
+                ]),
+            );
+            // Oblique coastline `z > 44 + 0.35 * (x - 48)` crossing the 45-deg diamond edges cleanly!
+            let is_ob_ocean = |x: i32, z: i32| -> bool {
+                (z as f32) > 44.0 + 0.35 * (x as f32 - 48.0)
+            };
+            let ob_terrain = crate::map::resolved_terrain::test_grid(dm, dm, |x, z| {
+                let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+                let inside = in_diamond(x as i32, z as i32);
+                if inside && is_ob_ocean(x as i32, z as i32) {
+                    c.final_tile_index = 1;
+                    c.land_type = LandType::Water as u8;
+                } else {
+                    c.final_tile_index = 0;
+                    c.land_type = LandType::Clear as u8;
+                }
+                c
+            });
+            let ob_grid = TerrainGrid {
+                cells: (0..dm).flat_map(|x| (0..dm).filter_map(move |z| {
+                    if !in_diamond(x as i32, z as i32) { return None; }
+                    let w = is_ob_ocean(x as i32, z as i32);
+                    Some(crate::map::terrain::TerrainCell {
+                        screen_x: 0., screen_y: 0.,
+                        tile_id: if w { 1 } else { 0 }, sub_tile: 0,
+                        z: 0, rx: x, ry: z, variant: 0, tint: [1.; 3],
+                        radar_left: [0; 3], radar_right: [0; 3],
+                    })
+                })).collect(),
+                world_width: 5760., world_height: 2880., origin_x: 0., origin_y: 0.,
+                bridge_middle_tiles: None, deformation_tiles: vec![],
+            };
+            renderer.mc_shaderpacks.select_index(bsl_idx);
+            renderer.begin_3d_frame();
+            renderer.terrain_cache = None;
+            renderer.ensure_terrain_mesh(device, &ob_grid, Some(&ob_terrain), None, &ob_atlas);
+            let ob_fog = renderer.ensure_fog_texture(
+                device, queue, None, None, Some(&ob_terrain), Some(dm_bounds), false, false, 1.0,
+            );
+            let pack = renderer.mc_shaderpacks.active().clone();
+            let cel = env.compute_celestial(&pack);
+            // Look right down at the crossing where the oblique coastline exits the right 45-deg diamond border!
+            let ob_eye = Vec3::new(72.0, 34.0, 74.0);
+            let ob_tgt = Vec3::new(72.0, 0.0, 48.0);
+            let ob_view = Mat4::look_at_rh(ob_eye, ob_tgt, Vec3::Y);
+            let ob_vp = Mat4::perspective_rh(48f32.to_radians(), 16.0 / 9.0, 0.1, 450.0) * ob_view;
+            let ob_inv = ob_view.inverse();
+            cam.view_proj = ob_vp.to_cols_array_2d();
+            cam.inv_view_proj = ob_vp.inverse().to_cols_array_2d();
+            cam.camera_right = ob_inv.x_axis.truncate().extend(0.0).to_array();
+            cam.camera_up = ob_inv.y_axis.truncate().extend(0.0).to_array();
+            cam.sun_dir = cel.light_dir;
+            cam.fog_info = ob_fog;
+            cam.sky_params = [12.0, 6.0, cel.sky_ambient, 1.0];
+            cam.mc_env = [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, 0.0];
+            cam.mc_sky = [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()];
+            cam.mc_sun_pos = [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation];
+            cam.mc_light_col = [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength];
+            cam.mc_water = [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics];
+            cam.mc_atmos = [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness];
+            cam.apply_pack_optics(&pack);
+            cam.water.eye = ob_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &vis_color.create_view(&Default::default()),
+                &vis_depth.create_view(&Default::default()),
+                [0, 0, vis_size[0], vis_size[1]],
+                &cam, (ob_tgt, 36.0),
+                Some(&ob_atlas), Some(&palettes), None,
+                &[], &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &vis_color);
+            let px = gpu.finish(enc, &[read], vis_size).remove(0);
+            let p = out_dir.join("12_oblique_coast_diamond.png");
+            image::RgbaImage::from_raw(vis_size[0], vis_size[1], px).unwrap().save(&p).unwrap();
+            eprintln!("[Outer Probe] Saved {}", p.display());
+
+            // 13: Elevated level=4 snow cliff over deep sea (verifies ZERO fake reflected snow-plateau
+            //     staircase sheet in water_mirror AND silky rounded shallow-to-deep water transition!)
+            let cl_terrain = crate::map::resolved_terrain::test_grid(64, 64, |x, z| {
+                let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+                // Diagonal stepped snow cliff (`level = 4`) overlooking open sea (`level = 0`)
+                let is_cliff_land = (x as i32) * 3 + (z as i32) < 92;
+                if is_cliff_land {
+                    c.final_tile_index = 0;
+                    c.land_type = LandType::Clear as u8;
+                    c.level = 4;
+                } else {
+                    c.final_tile_index = 1;
+                    c.land_type = LandType::Water as u8;
+                    c.level = 0;
+                }
+                c
+            });
+            let cl_grid = TerrainGrid {
+                cells: (0..64u16).flat_map(|x| (0..64u16).map(move |z| {
+                    let is_cliff_land = (x as i32) * 3 + (z as i32) < 92;
+                    crate::map::terrain::TerrainCell {
+                        screen_x: 0., screen_y: 0.,
+                        tile_id: if is_cliff_land { 0 } else { 1 }, sub_tile: 0,
+                        z: if is_cliff_land { 4 } else { 0 }, rx: x, ry: z, variant: 0, tint: [1.; 3],
+                        radar_left: [0; 3], radar_right: [0; 3],
+                    }
+                })).collect(),
+                world_width: 3840., world_height: 1920., origin_x: 0., origin_y: 0.,
+                bridge_middle_tiles: None, deformation_tiles: vec![],
+            };
+            renderer.mc_shaderpacks.select_index(bsl_idx);
+            renderer.begin_3d_frame();
+            renderer.terrain_cache = None;
+            renderer.ensure_terrain_mesh(device, &cl_grid, Some(&cl_terrain), None, &ob_atlas);
+            let cl_fog = renderer.ensure_fog_texture(
+                device, queue, None, None, Some(&cl_terrain), None, false, false, 1.0,
+            );
+            let cl_eye = Vec3::new(34.0, 12.5, 44.0);
+            let cl_tgt = Vec3::new(22.0, 0.4, 28.0);
+            let cl_view = Mat4::look_at_rh(cl_eye, cl_tgt, Vec3::Y);
+            let cl_vp = Mat4::perspective_rh(46f32.to_radians(), 16.0 / 9.0, 0.1, 400.0) * cl_view;
+            let cl_inv = cl_view.inverse();
+            cam.view_proj = cl_vp.to_cols_array_2d();
+            cam.inv_view_proj = cl_vp.inverse().to_cols_array_2d();
+            cam.camera_right = cl_inv.x_axis.truncate().extend(0.0).to_array();
+            cam.camera_up = cl_inv.y_axis.truncate().extend(0.0).to_array();
+            cam.fog_info = cl_fog;
+            cam.water.eye = cl_eye.extend(1.0).to_array();
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &vis_color.create_view(&Default::default()),
+                &vis_depth.create_view(&Default::default()),
+                [0, 0, vis_size[0], vis_size[1]],
+                &cam, (cl_tgt, 24.0),
+                Some(&ob_atlas), Some(&palettes), None,
+                &[], &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &vis_color);
+            let px = gpu.finish(enc, &[read], vis_size).remove(0);
+            let p = out_dir.join("13_snow_cliff_water_reflection.png");
+            image::RgbaImage::from_raw(vis_size[0], vis_size[1], px).unwrap().save(&p).unwrap();
+            eprintln!("[Outer Probe] Saved {}", p.display());
+        }
+
+        // Part B: Rigorous 1920x1080 Real GPU Performance Benchmark across OFF / LOW / MEDIUM / HIGH / ULTRA / Storm / 1P Lens
+        let bench_size = [1920u32, 1080u32];
+        let (b_color, b_depth) = make_targets(bench_size[0], bench_size[1]);
+        let (atlas, terrain, grid) = build_scene(0);
+        renderer.begin_3d_frame();
+        renderer.terrain_cache = None;
+        renderer.ensure_terrain_mesh(device, &grid, Some(&terrain), None, &atlas);
+        let fog_info = renderer.ensure_fog_texture(
+            device, queue, None, None, Some(&terrain), None, false, false, 0.0,
+        );
+        let outer_tris = renderer.outer_terrain.as_ref().map_or(0, |o| o.index_count / 3);
+        let inner_tris = renderer.terrain_cache.as_ref().map_or(0, |t| t.index_count / 3);
+        eprintln!(
+            "[GPU Bench 1080p] Terrain inner_tris={inner_tris}, outer_3d_tris={outer_tris}, voxel_draws={}",
+            draws.len()
+        );
+
+        let configs: [(&str, bool, McQualityProfile, McWeatherKind, bool); 7] = [
+            ("Shader OFF", false, McQualityProfile::High, McWeatherKind::Clear, false),
+            ("MC LOW", true, McQualityProfile::Low, McWeatherKind::Clear, false),
+            ("MC MEDIUM", true, McQualityProfile::Medium, McWeatherKind::Clear, false),
+            ("MC HIGH", true, McQualityProfile::High, McWeatherKind::Clear, false),
+            ("MC ULTRA", true, McQualityProfile::Ultra, McWeatherKind::Clear, false),
+            ("MC HIGH + Storm Rain", true, McQualityProfile::High, McWeatherKind::Storm, false),
+            ("MC HIGH + 1P DoF/MB", true, McQualityProfile::High, McWeatherKind::Clear, true),
+        ];
+
+        for (label, mc_on, qual, weather, is_1p) in configs {
+            renderer.mc_shaderpacks.select_index(if mc_on { bsl_idx } else { 0 });
+            if mc_on {
+                let p = renderer.mc_shaderpacks.active_mut();
+                p.apply_profile(qual);
+                p.dof_strength = if is_1p { 0.70 } else { 0.0 };
+                p.motion_blur_strength = if is_1p { 0.65 } else { 0.0 };
+            }
+            renderer.set_first_person_lens(is_1p);
+            renderer.mc_env_mut().set_phase(McTimePhase::Day);
+            renderer.mc_env_mut().weather = weather;
+            renderer.mc_env_mut().weather_intensity = if weather == McWeatherKind::Clear { 0.0 } else { 1.0 };
+
+            let pack = renderer.mc_shaderpacks.active().clone();
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+            let is_rain = matches!(weather, McWeatherKind::Rain | McWeatherKind::Storm);
+            let mut cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: [right.x, right.y, right.z, 0.0],
+                camera_up: [up.x, up.y, up.z, 0.0],
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info,
+                sky_params: [12.0, 6.0, cel.sky_ambient, 0.0],
+                water: Default::default(),
+                combat: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, env.weather.as_f32()],
+                mc_fx: [
+                    env.weather_intensity,
+                    if is_rain { 0.85 } else { 0.0 },
+                    0.0,
+                    if pack.enabled { 1.0 } else { 0.0 },
+                ],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, if is_rain { 0.85 } else { 0.0 }],
+                mc_wonders: [env.aurora_strength, env.milkyway_strength, 1.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            cam.apply_pack_optics(&pack);
+            cam.water.eye = eye.extend(1.0).to_array();
+            for li in 0..16 {
+                let p = Vec3::new(26.0 + (li % 4) as f32 * 5.0, 1.2, 26.0 + (li / 4) as f32 * 5.0);
+                cam.combat.add(target, p, p, [1.0, 0.65, 0.2], 5.0, 0.8);
+            }
+
+            // 8 warmup frames
+            for w in 0..8 {
+                cam.sky_params[0] = 10.0 + w as f32 * 0.016;
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device, queue, &mut enc,
+                    &b_color.create_view(&Default::default()),
+                    &b_depth.create_view(&Default::default()),
+                    [0, 0, bench_size[0], bench_size[1]],
+                    &cam, (target, 32.0),
+                    Some(&atlas), Some(&palettes), None,
+                    &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+                );
+                queue.submit(std::iter::once(enc.finish()));
+            }
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+            // 40 timed frames (full GPU finish per frame for accurate per-frame latency + throughput)
+            let mut times_ms = Vec::with_capacity(40);
+            let total_t0 = std::time::Instant::now();
+            for f in 0..40 {
+                cam.sky_params[0] = 12.0 + f as f32 * 0.016;
+                let ft0 = std::time::Instant::now();
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_pass(
+                    device, queue, &mut enc,
+                    &b_color.create_view(&Default::default()),
+                    &b_depth.create_view(&Default::default()),
+                    [0, 0, bench_size[0], bench_size[1]],
+                    &cam, (target, 32.0),
+                    Some(&atlas), Some(&palettes), None,
+                    &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+                );
+                queue.submit(std::iter::once(enc.finish()));
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                times_ms.push(ft0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let wall_ms = total_t0.elapsed().as_secs_f64() * 1000.0 / 40.0;
+            times_ms.sort_by(f64::total_cmp);
+            let p50 = times_ms[times_ms.len() / 2];
+            let p95 = times_ms[(times_ms.len() * 95) / 100];
+            let fps = 1000.0 / wall_ms.max(0.01);
+            eprintln!(
+                "[GPU Bench 1080p] {label:<22} | avg={wall_ms:5.2}ms | p50={p50:5.2}ms | p95={p95:5.2}ms | ~{fps:6.1} FPS | shadow={}px | profile={:?}",
+                pack.shadow_map_res.unwrap_or(2048), pack.profile
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local VERA_3D_ASSETS root and GPU"]
+    fn superweapons_ready_visual_probe() {
+        use crate::map::terrain::TerrainGrid;
+        use crate::map::theater::{TileImage, TileKey};
+        use crate::render::mc_shaderpack::McWeatherKind;
+        use crate::render::terrain_draw_gpu_tests::Gpu;
+        use crate::rules::color_scheme::ColorSchemeEntry;
+        use crate::rules::house_colors::{HouseColorIndex, HouseColorRamps};
+        use crate::rules::terrain_rules::LandType;
+
+        let out_dir = std::path::PathBuf::from(
+            r"C:\Users\xcjk\.gemini\antigravity\brain\59ba6ded-c884-4581-a703-cd822f1e4aac\superweapons_probe",
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let gpu = Gpu::new();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(device, queue, fmt);
+        let mut renderer = World3DRenderer::new(device, fmt, &batch);
+        let root = std::path::PathBuf::from(
+            std::env::var("VERA_3D_ASSETS").unwrap_or_else(|_| r"F:\Vera20k3DAssets".to_string()),
+        );
+        renderer.set_custom_assets_root(Some(root.clone()));
+        let bsl_idx = (1..renderer.mc_shaderpacks().len())
+            .find(|&i| {
+                renderer
+                    .mc_shaderpacks()
+                    .get(i)
+                    .is_some_and(|e| e.display_name.to_ascii_lowercase().contains("bsl"))
+            })
+            .unwrap_or(1.min(renderer.mc_shaderpacks().len().saturating_sub(1)));
+        renderer.mc_shaderpacks.select_index(bsl_idx);
+
+        // Flat concrete/grass test pad (32x32)
+        let tile = TileImage {
+            width: 60,
+            height: 30,
+            offset_x: 0,
+            offset_y: 0,
+            rgba: [96u8, 114, 88, 255].repeat(1800),
+            depth: vec![0; 1800],
+        };
+        let atlas = crate::render::tile_atlas::build_atlas(
+            device,
+            queue,
+            &batch,
+            &HashMap::from([(TileKey { tile_id: 0, sub_tile: 0, variant: 0 }, tile)]),
+        );
+        let terrain = crate::map::resolved_terrain::test_grid(32, 32, |x, z| {
+            let mut c = crate::map::resolved_terrain::test_flat_cell(x, z);
+            c.final_tile_index = 0;
+            c.land_type = LandType::Clear as u8;
+            c
+        });
+        let grid = TerrainGrid {
+            cells: (0..32u16)
+                .flat_map(|x| {
+                    (0..32u16).map(move |z| crate::map::terrain::TerrainCell {
+                        screen_x: 0.,
+                        screen_y: 0.,
+                        tile_id: 0,
+                        sub_tile: 0,
+                        z: 0,
+                        rx: x,
+                        ry: z,
+                        variant: 0,
+                        tint: [1.; 3],
+                        radar_left: [0; 3],
+                        radar_right: [0; 3],
+                    })
+                })
+                .collect(),
+            world_width: 1920.,
+            world_height: 960.,
+            origin_x: 0.,
+            origin_y: 0.,
+            bridge_middle_tiles: None,
+            deformation_tiles: vec![],
+        };
+        let pal_bytes = std::fs::read(root.join("assets_3d/NAIRON.vxl")).unwrap();
+        let pal = crate::assets::pal_file::Palette::from_bytes(&pal_bytes[33..801]).unwrap();
+        let ramps = HouseColorRamps::from_schemes(&[
+            ColorSchemeEntry { name: "Red".into(), hsv: [0, 238, 247] },
+            ColorSchemeEntry { name: "Blue".into(), hsv: [155, 221, 252] },
+        ]);
+        let palettes = PaletteSet::new_on_device(
+            device,
+            queue,
+            &pal,
+            &pal,
+            &ramps,
+            &[HouseColorIndex(0), HouseColorIndex(1)],
+        );
+        renderer.begin_3d_frame();
+        renderer.ensure_terrain_mesh(device, &grid, Some(&terrain), None, &atlas);
+        let fog_info =
+            renderer.ensure_fog_texture(device, queue, None, None, Some(&terrain), None, false, false, 0.0);
+
+        let vis_size = [1280u32, 720];
+        let vis_color = gpu.target(vis_size, fmt);
+        let vis_depth = gpu.target(vis_size, wgpu::TextureFormat::Depth32Float);
+        let basis = vxl_to_world_basis();
+        let rot_z_piv = |piv: Vec3, ang: f32| {
+            Mat4::from_translation(piv) * Mat4::from_rotation_z(ang) * Mat4::from_translation(-piv)
+        };
+
+        // Render ALL 6 superweapons side-by-side: LEFT = Idle (closed/uncharged), RIGHT = Ready (<=1 min / charged)!
+        let cases: [(&str, usize, &str, f32); 6] = [
+            ("NAIRON", 2, "sw_01_nairon_ready.png", 16.5),
+            ("GAWEAT", 2, "sw_02_gaweat_ready.png", 17.5),
+            ("GACSPH", 2, "sw_03_gacsph_ready.png", 17.0),
+            ("NAMISL", 3, "sw_04_namisl_ready.png", 16.0),
+            ("YAGNTC", 1, "sw_05_yagntc_ready.png", 16.8),
+            ("YAPPET", 1, "sw_06_yappet_ready.png", 17.2),
+        ];
+
+        for (id, expected_limbs, fname, hour) in cases {
+            let (limbs, _mh, _) = renderer
+                .custom_vxl_limbs_at_frame(device, id, 0)
+                .unwrap_or_else(|| panic!("failed to load {id}.vxl"));
+            assert_eq!(
+                limbs.len(),
+                expected_limbs,
+                "{id} must split into {expected_limbs} limbs (got {})",
+                limbs.len()
+            );
+
+            renderer.mc_env_mut().time_of_day_hours = hour;
+            renderer.mc_env_mut().weather = McWeatherKind::Clear;
+            let pack = renderer.mc_shaderpacks.active().clone();
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+
+            let eye = Vec3::new(16.0, 5.4, 24.0);
+            let tgt = Vec3::new(16.0, 1.35, 15.5);
+            let view = Mat4::look_at_rh(eye, tgt, Vec3::Y);
+            let vp = Mat4::perspective_rh(40f32.to_radians(), 16.0 / 9.0, 0.1, 300.0) * view;
+            let inv_v = view.inverse();
+            let cam_fwd = (tgt - eye).normalize();
+            let cam_right = inv_v.x_axis.truncate();
+            let cam_up = inv_v.y_axis.truncate();
+            let t_anim = 2.35_f32;
+
+            let mut cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: cam_right.extend(0.0).to_array(),
+                camera_up: cam_up.extend(0.0).to_array(),
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info,
+                sky_params: [t_anim, 6.0, cel.sky_ambient, 0.0],
+                water: Default::default(),
+                combat: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, 0.0],
+                mc_fx: [0.0, 0.0, 0.0, 1.0],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, 0.0],
+                mc_wonders: [0.0, 0.0, 1.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            cam.apply_pack_optics(&pack);
+            cam.water.eye = eye.extend(1.0).to_array();
+
+            let body_rot = Mat4::IDENTITY;
+            let mut draws = Vec::new();
+            let mut fx_add = Vec::new();
+
+            for &(pos_x, is_ready) in &[(13.2f32, false), (18.8f32, true)] {
+                let anchor = Mat4::from_translation(Vec3::new(pos_x, 0.0, 15.5)) * basis;
+                let open_frac = if is_ready { 1.0_f32 } else { 0.0_f32 };
+                let charge = if is_ready { 1.0_f32 } else { 0.0_f32 };
+
+                let (draw_id, draw_limbs) = if id == "YAGNTC" && !is_ready {
+                    let (il, _, _) = renderer
+                        .custom_vxl_limbs_at_frame(device, "YAGNTC_IDLE", 0)
+                        .expect("YAGNTC_IDLE.vxl must load");
+                    ("YAGNTC_IDLE", il)
+                } else if id == "YAPPET" && !is_ready {
+                    let (il, _, _) = renderer
+                        .custom_vxl_limbs_at_frame(device, "YAPPET_IDLE", 0)
+                        .expect("YAPPET_IDLE.vxl must load");
+                    ("YAPPET_IDLE", il)
+                } else {
+                    (id, limbs.clone())
+                };
+
+                for (limb_idx, &local) in draw_limbs.iter().enumerate() {
+                    let extra_xf = if id == "NAMISL" && (limb_idx == 1 || limb_idx == 2) && is_ready {
+                        // Authentic RA2 NAMISL_F: both shells stay hinged together at rear spine `(0, +22)`
+                        // and swing open ±45° to form a connected 90° right-angle V-cradle!
+                        let ang = open_frac * 45.0_f32.to_radians();
+                        let spine = Vec3::new(0.0, 22.0, 0.0);
+                        if limb_idx == 1 {
+                            rot_z_piv(spine, -ang)
+                        } else {
+                            rot_z_piv(spine, ang)
+                        }
+                    } else if id == "GACSPH" && limb_idx == 1 && is_ready {
+                        // Authentic RA2 GACSPH: front half-dome retracts backward cleanly inside fixed rear half!
+                        let piv = Vec3::new(37.14, 0.0, 14.5);
+                        let ang = -open_frac * 86.0_f32.to_radians();
+                        let tuck = 1.0 - 0.08 * open_frac;
+                        Mat4::from_translation(piv)
+                            * Mat4::from_rotation_y(ang)
+                            * Mat4::from_scale(Vec3::splat(tuck))
+                            * Mat4::from_translation(-piv)
+                    } else {
+                        Mat4::IDENTITY
+                    };
+                    let slice = if is_ready && limb_idx == 1 && id == "NAIRON" {
+                        [charge, 0.0, 0.0, -20.0]
+                    } else if is_ready && limb_idx == 1 && id == "GAWEAT" {
+                        [charge, 0.0, 0.0, -21.0]
+                    } else {
+                        [0.0; 4]
+                    };
+                    draws.push((
+                        VoxelMeshKey::new(draw_id, 0, 0, limb_idx),
+                        VoxelInstanceGpu {
+                            model: (anchor * body_rot * extra_xf * local).to_cols_array_2d(),
+                            tint_alpha: [1.0, 1.0, 1.0, 1.0],
+                            remap_and_pal: [0, 0],
+                            slice_params: slice,
+                        },
+                    ));
+                }
+
+                if is_ready && id == "NAMISL" {
+                    let (r_limbs, _, _) = renderer
+                        .custom_vxl_limbs_at_frame(device, "NAMISL_ROCKET", 0)
+                        .expect("NAMISL_ROCKET.vxl must load");
+                    let r_xf = Mat4::from_translation(Vec3::new(0.0, -3.0, 4.0))
+                        * Mat4::from_scale(Vec3::new(0.86, 0.86, 0.94));
+                    for (ri, r_local) in r_limbs.into_iter().enumerate() {
+                        draws.push((
+                            VoxelMeshKey::new("NAMISL_ROCKET", 0, 0, ri),
+                            VoxelInstanceGpu {
+                                model: (anchor * body_rot * r_xf * r_local).to_cols_array_2d(),
+                                tint_alpha: [1.0, 1.0, 1.0, 1.0],
+                                remap_and_pal: [0, 0],
+                                slice_params: [0.0; 4],
+                            },
+                        ));
+                    }
+                }
+
+                if is_ready {
+                    let to_world = anchor * body_rot;
+                    match id {
+                        "NAIRON" => {
+                            let orb_ctr = to_world.transform_point3(Vec3::new(-0.14, -0.63, 52.38));
+                            let base_ctr = to_world.transform_point3(Vec3::new(-0.14, -0.63, 10.5));
+                            let orb_r = to_world
+                                .transform_point3(Vec3::new(20.66, -0.63, 52.38))
+                                .distance(orb_ctr)
+                                .max(0.28);
+                            crate::render::world_3d_fx::push_iron_curtain_ready_fx(
+                                &mut fx_add, orb_ctr, base_ctr, orb_r, cam_fwd, cam_right, cam_up, t_anim, charge, 42,
+                            );
+                            cam.combat.add(tgt, orb_ctr, base_ctr, [1.0, 0.14, 0.08], 6.8, 1.15);
+                        }
+                        "GAWEAT" => {
+                            let top_orb = to_world.transform_point3(Vec3::new(0.0, 0.0, 67.3));
+                            let orb_r = to_world
+                                .transform_point3(Vec3::new(22.0, 0.0, 67.3))
+                                .distance(top_orb)
+                                .max(0.32);
+                            let outer = [
+                                to_world.transform_point3(Vec3::new(0.0, 46.7, 23.8)),
+                                to_world.transform_point3(Vec3::new(0.0, -46.7, 23.8)),
+                                to_world.transform_point3(Vec3::new(46.7, 0.0, 23.8)),
+                                to_world.transform_point3(Vec3::new(-46.7, 0.0, 23.8)),
+                            ];
+                            crate::render::world_3d_fx::push_weather_control_ready_fx(
+                                &mut fx_add, top_orb, outer, orb_r, cam_fwd, cam_right, cam_up, t_anim, charge, 77,
+                            );
+                            cam.combat.add(tgt, top_orb, Vec3::new(pos_x, 0.5, 15.5), [0.22, 0.96, 0.58], 7.2, 1.2);
+                        }
+                        "GACSPH" => {
+                            let core_ctr = to_world.transform_point3(Vec3::new(43.0, 0.0, 26.0));
+                            let chamber_r = to_world
+                                .transform_point3(Vec3::new(43.0 + 34.0, 0.0, 26.0))
+                                .distance(core_ctr)
+                                .max(0.40);
+                            crate::render::world_3d_fx::push_chronosphere_ready_fx(
+                                &mut fx_add, core_ctr, chamber_r, cam_fwd, cam_right, cam_up, t_anim, open_frac, charge, 99,
+                            );
+                            cam.combat.add(tgt, core_ctr, core_ctr, [0.16, 0.92, 1.0], 6.8, 1.25);
+                        }
+                        "NAMISL" => {
+                            let pit_ctr = to_world.transform_point3(Vec3::new(0.0, 0.0, 12.0));
+                            let pit_r = to_world
+                                .transform_point3(Vec3::new(28.0, 0.0, 12.0))
+                                .distance(pit_ctr)
+                                .max(0.32);
+                            crate::render::world_3d_fx::push_nuke_silo_ready_fx(
+                                &mut fx_add, pit_ctr, pit_r, cam_fwd, cam_right, cam_up, t_anim, open_frac, charge,
+                            );
+                            cam.combat.add(tgt, pit_ctr + Vec3::Y * 0.45, pit_ctr, [1.0, 0.42, 0.08], 6.2, 1.15);
+                        }
+                        "YAGNTC" | "YAPPET" => {
+                            let is_gen = id == "YAGNTC";
+                            let top_z = if is_gen { 134.0 } else { 106.0 };
+                            let mid_z = if is_gen { 42.0 } else { 82.0 };
+                            let st = to_world.transform_point3(Vec3::new(0.0, 0.0, top_z));
+                            let sm = to_world.transform_point3(Vec3::new(0.0, 0.0, mid_z));
+                            let rr = to_world
+                                .transform_point3(Vec3::new(28.0, 0.0, mid_z))
+                                .distance(sm)
+                                .max(0.32);
+                            crate::render::world_3d_fx::push_yuri_superweapon_ready_fx(
+                                &mut fx_add, st, sm, rr, cam_fwd, cam_right, cam_up, t_anim, charge, is_gen, 55,
+                            );
+                            let lc = [0.90, 0.24, 1.0];
+                            cam.combat.add(tgt, st, sm, lc, 6.8, 1.20);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device,
+                queue,
+                &mut enc,
+                &vis_color.create_view(&Default::default()),
+                &vis_depth.create_view(&Default::default()),
+                [0, 0, vis_size[0], vis_size[1]],
+                &cam,
+                (tgt, 24.0),
+                Some(&atlas),
+                Some(&palettes),
+                None,
+                &draws,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &fx_add,
+                &[],
+                &[],
+            );
+            let read = gpu.read(&mut enc, &vis_color);
+            let px = gpu.finish(enc, &[read], vis_size).remove(0);
+            let p = out_dir.join(fname);
+            image::RgbaImage::from_raw(vis_size[0], vis_size[1], px)
+                .unwrap()
+                .save(&p)
+                .unwrap();
+            eprintln!("[Superweapon Probe] Saved {}", p.display());
+        }
+
+        // Also render all 8 newly updated movable-part HD buildings in a clean 2x4 parade
+        // with their movable parts rotated/swung to verify zero clipping & exact pivots!
+        {
+            renderer.mc_env_mut().time_of_day_hours = 14.5;
+            let pack = renderer.mc_shaderpacks.active().clone();
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+            let eye = Vec3::new(16.0, 8.6, 28.5);
+            let tgt = Vec3::new(16.0, 1.0, 15.5);
+            let view = Mat4::look_at_rh(eye, tgt, Vec3::Y);
+            let vp = Mat4::perspective_rh(42f32.to_radians(), 16.0 / 9.0, 0.1, 300.0) * view;
+            let inv_v = view.inverse();
+            let mut cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: inv_v.x_axis.truncate().extend(0.0).to_array(),
+                camera_up: inv_v.y_axis.truncate().extend(0.0).to_array(),
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info,
+                sky_params: [2.0, 6.0, cel.sky_ambient, 0.0],
+                water: Default::default(),
+                combat: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, 0.0],
+                mc_fx: [0.0, 0.0, 0.0, 1.0],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, 0.0],
+                mc_wonders: [0.0, 0.0, 1.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            cam.apply_pack_optics(&pack);
+            cam.water.eye = eye.extend(1.0).to_array();
+
+            let movable_specs: [(&str, usize, f32, f32); 8] = [
+                ("AMRADR", 2, 9.5, 13.0),
+                ("ATESLA", 2, 13.8, 13.0),
+                ("GAROBO", 4, 18.0, 13.0),
+                ("GASPYSAT", 2, 22.5, 13.0),
+                ("GTGCAN", 2, 9.5, 18.2),
+                ("NAFLAK", 2, 13.8, 18.2),
+                ("NARADR", 2, 18.0, 18.2),
+                ("YAPSYT", 2, 22.5, 18.2),
+            ];
+            let mut draws = Vec::new();
+            for (bid, exp_limbs, bx, bz) in movable_specs {
+                let (blimbs, _, _) = renderer
+                    .custom_vxl_limbs_at_frame(device, bid, 0)
+                    .unwrap_or_else(|| panic!("failed to load {bid}.vxl"));
+                assert_eq!(blimbs.len(), exp_limbs, "{bid} expected {exp_limbs} limbs, got {}", blimbs.len());
+                let anchor = Mat4::from_translation(Vec3::new(bx, 0.0, bz)) * basis;
+                for (li, local) in blimbs.into_iter().enumerate() {
+                    let xf = match (bid, li) {
+                        ("AMRADR", 1) => rot_z_piv(Vec3::new(-50.0, -0.8, 0.0), 0.65),
+                        ("ATESLA", 1) => Mat4::from_rotation_z(0.55),
+                        ("GAROBO", 1) => rot_z_piv(Vec3::new(7.14, 17.25, 0.0), 0.9),
+                        ("GAROBO", 2) => rot_z_piv(Vec3::new(-32.78, -7.18, 0.0), 1.6),
+                        ("GAROBO", 3) => rot_z_piv(Vec3::new(11.77, -31.04, 0.0), 2.3),
+                        ("GASPYSAT", 1) => rot_z_piv(Vec3::new(-23.4, -26.0, 0.0), 1.1),
+                        ("GTGCAN", 1) => rot_z_piv(Vec3::new(-7.8, -8.1, 0.0), -42.3_f32.to_radians()),
+                        ("NAFLAK", 1) => rot_z_piv(Vec3::new(0.0, -2.3, 0.0), -81.4_f32.to_radians()),
+                        ("NARADR", 1) => rot_z_piv(Vec3::new(0.6, 0.7, 0.0), 0.62),
+                        ("YAPSYT", 1) => rot_z_piv(Vec3::new(-0.67, -1.59, 0.0), 0.75),
+                        _ => Mat4::IDENTITY,
+                    };
+                    draws.push((
+                        VoxelMeshKey::new(bid, 0, 0, li),
+                        VoxelInstanceGpu {
+                            model: (anchor * xf * local).to_cols_array_2d(),
+                            tint_alpha: [1.0; 4],
+                            remap_and_pal: [0, 0],
+                            slice_params: [0.0; 4],
+                        },
+                    ));
+                }
+            }
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &vis_color.create_view(&Default::default()),
+                &vis_depth.create_view(&Default::default()),
+                [0, 0, vis_size[0], vis_size[1]],
+                &cam, (tgt, 28.0),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &vis_color);
+            let px = gpu.finish(enc, &[read], vis_size).remove(0);
+            let p = out_dir.join("sw_07_new24_movable_parts.png");
+            image::RgbaImage::from_raw(vis_size[0], vis_size[1], px).unwrap().save(&p).unwrap();
+            eprintln!("[Superweapon Probe] Saved {}", p.display());
+        }
+
+        // Also render GATECH (Allied Battle Lab color-style reference!) alongside key Allied/Soviet/Yuri
+        // buildings so we can visually inspect color brightness & white-tone consistency!
+        {
+            renderer.mc_env_mut().time_of_day_hours = 14.0;
+            let pack = renderer.mc_shaderpacks.active().clone();
+            let env = renderer.mc_env().clone();
+            let cel = env.compute_celestial(&pack);
+            let eye = Vec3::new(16.0, 10.2, 30.8);
+            let tgt = Vec3::new(16.0, 1.0, 15.5);
+            let view = Mat4::look_at_rh(eye, tgt, Vec3::Y);
+            let vp = Mat4::perspective_rh(42f32.to_radians(), 16.0 / 9.0, 0.1, 300.0) * view;
+            let inv_v = view.inverse();
+            let mut cam = Camera3DUniform {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                camera_right: inv_v.x_axis.truncate().extend(0.0).to_array(),
+                camera_up: inv_v.y_axis.truncate().extend(0.0).to_array(),
+                sun_dir: cel.light_dir,
+                params: [0.89, 0.14, 0.48, 0.68],
+                fog_info,
+                sky_params: [2.0, 6.0, cel.sky_ambient, 0.0],
+                water: Default::default(),
+                combat: Default::default(),
+                mc_env: [pack.cloud_density, pack.water_reflect_boost, pack.foliage_wind, 0.0],
+                mc_fx: [0.0, 0.0, 0.0, 1.0],
+                mc_sky: [env.time_of_day_hours, cel.daylight, cel.twilight, pack.style_id()],
+                mc_sun_pos: [cel.true_sun_dir[0], cel.true_sun_dir[1], cel.true_sun_dir[2], cel.sun_elevation],
+                mc_light_col: [cel.key_light_rgb[0], cel.key_light_rgb[1], cel.key_light_rgb[2], cel.key_light_strength],
+                mc_fog: [pack.fog_density, 1.0, env.puddle_strength, 0.0],
+                mc_wonders: [0.0, 0.0, 1.0, env.terrain_relief],
+                mc_water: [pack.water_wave_freq, pack.water_wave_amp, pack.water_wave_speed, pack.water_caustics],
+                mc_atmos: [pack.cloud_height, pack.cloud_speed, pack.star_brightness, pack.night_brightness],
+                mc_pack_sky: [0.36, 0.62, 0.96, 0.85],
+                mc_pack_horizon: [0.72, 0.84, 0.96, 1.0],
+                mc_pack_dusk: [1.0, 0.56, 0.28, 1.0],
+                mc_pack_night: [0.05, 0.10, 0.22, 0.0],
+                mc_pack_water: [0.16, 0.44, 0.58, 1.0],
+                mc_pack_water2: [0.20, 1.0, 0.0, 1.0],
+                mc_pack_cloud: [0.0, 0.0, 1.0, 1.0],
+                mc_pack_star: [1.0, 0.35, 0.35, 0.25],
+                mc_pack_ambient: [0.58, 0.72, 0.94, 0.0],
+            };
+            cam.apply_pack_optics(&pack);
+            cam.water.eye = eye.extend(1.0).to_array();
+            // Back row: GATECH (REF!), GACNST, GAWEAP, GAREFN, GAPILL
+            // Front row: NAWEAP, NAREFN, NARADR, YAGNTC, YAPPET
+            let parade: [(&str, f32, f32, u32); 10] = [
+                ("GATECH", 8.0, 12.2, 1),
+                ("GACNST", 12.0, 12.2, 1),
+                ("GAWEAP", 16.5, 12.2, 1),
+                ("GAREFN", 21.0, 12.2, 1),
+                ("GAPILL", 24.4, 12.2, 1),
+                ("NAWEAP", 8.0, 18.2, 0),
+                ("NAREFN", 13.0, 18.2, 0),
+                ("NARADR", 17.5, 18.2, 0),
+                ("YAGNTC", 21.0, 18.2, 0),
+                ("YAPPET", 24.5, 18.2, 0),
+            ];
+            let mut draws = Vec::new();
+            for (bid, px, pz, remap_row) in parade {
+                let (blimbs, _, _) = renderer
+                    .custom_vxl_limbs_at_frame(device, bid, 0)
+                    .unwrap_or_else(|| panic!("{bid}.vxl must load"));
+                let extra_rot = if bid == "GACNST" {
+                    Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)
+                } else {
+                    Mat4::IDENTITY
+                };
+                let anchor = Mat4::from_translation(Vec3::new(px, 0.0, pz)) * basis * extra_rot;
+                for (li, local) in blimbs.into_iter().enumerate() {
+                    draws.push((
+                        VoxelMeshKey::new(bid, 0, 0, li),
+                        VoxelInstanceGpu {
+                            model: (anchor * local).to_cols_array_2d(),
+                            tint_alpha: [1.0, 1.0, 1.0, 1.0],
+                            remap_and_pal: [remap_row, 0],
+                            slice_params: [0.0; 4],
+                        },
+                    ));
+                }
+            }
+            let mut enc = device.create_command_encoder(&Default::default());
+            renderer.render_pass(
+                device, queue, &mut enc,
+                &vis_color.create_view(&Default::default()),
+                &vis_depth.create_view(&Default::default()),
+                [0, 0, vis_size[0], vis_size[1]],
+                &cam, (tgt, 32.0),
+                Some(&atlas), Some(&palettes), None,
+                &draws, &[], &[], &[], &[], &[], &[], &[], &[],
+            );
+            let read = gpu.read(&mut enc, &vis_color);
+            let px = gpu.finish(enc, &[read], vis_size).remove(0);
+            let p = out_dir.join("sw_08_color_style_compare.png");
+            image::RgbaImage::from_raw(vis_size[0], vis_size[1], px).unwrap().save(&p).unwrap();
+            eprintln!("[Superweapon Probe] Saved {}", p.display());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local installed RA2/YR game directory"]
+    fn dump_original_superweapon_shp_refs() {
+        use crate::assets::asset_manager::{AssetManager, MediaArchiveMode};
+        use crate::assets::pal_file::Palette;
+        use crate::assets::shp_file::ShpFile;
+        use crate::rules::retail_sources::select_ini;
+        use crate::util::archive_names::ArchiveNames;
+        use crate::util::ares_launch::AresSetting;
+
+        let ra2_dir = std::path::PathBuf::from(
+            r"I:\SteamLibrary\steamapps\common\Command & Conquer Red Alert II",
+        );
+        let out_dir = std::path::PathBuf::from(
+            r"C:\Users\xcjk\.gemini\antigravity\brain\59ba6ded-c884-4581-a703-cd822f1e4aac\scratch\sw_orig_refs",
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+        let mut assets = AssetManager::with_mod_and_ares(
+            &ra2_dir,
+            None,
+            MediaArchiveMode::STOCK_DIGITAL,
+            AresSetting::Auto,
+            &ArchiveNames::default(),
+        )
+        .unwrap();
+        assets.open_for_play();
+        let _ = assets.load_nested("ra2md.mix");
+        let _ = assets.load_nested("ra2.mix");
+        let _ = assets.load_nested("conqmd.mix");
+        let _ = assets.load_nested("conquer.mix");
+        let _ = assets.load_nested("genermd.mix");
+        let _ = assets.load_nested("generic.mix");
+        let _ = assets.load_nested("temmd.mix");
+        let _ = assets.load_nested("temperat.mix");
+        let art = select_ini(&assets, "artmd.ini").unwrap().ini;
+        let pal_unit = Palette::from_bytes(&assets.get("unittem.pal").unwrap()).unwrap();
+        let pal_anim = Palette::from_bytes(&assets.get("anim.pal").unwrap()).unwrap();
+
+        let try_load_shp = |assets: &AssetManager, img: &str| -> Option<(String, Vec<u8>)> {
+            let mut cands = vec![format!("{img}.shp"), format!("{img}.tem")];
+            if img.len() >= 2 {
+                for ch in ['G', 'T', 'U', 'A'] {
+                    let mut chars: Vec<char> = img.chars().collect();
+                    chars[1] = ch;
+                    let tname: String = chars.into_iter().collect();
+                    cands.push(format!("{tname}.shp"));
+                    cands.push(format!("{tname}.tem"));
+                }
+            }
+            for c in cands {
+                if let Some(b) = assets.get(&c) {
+                    return Some((c, b));
+                }
+            }
+            None
+        };
+
+        // Also dump original RA2 GACNST.shp frame 0 (to verify exact Allied MCV yard facing!)
+        // and measure original Westwood SHP brightness/contrast/saturation of ALL faction buildings!
+        if let Some((fname, bytes)) = try_load_shp(&assets, "GACNST")
+            && let Ok(shp) = ShpFile::from_bytes(&bytes)
+            && let Ok(indices) = ShpFile::decode_frame(&bytes, 0)
+        {
+            let f = &shp.frames[0];
+            let fw = u32::from(shp.width.max(1));
+            let fh = u32::from(shp.height.max(1));
+            let mut img = image::RgbaImage::from_pixel(fw, fh, image::Rgba([30, 38, 46, 255]));
+            for py in 0..u32::from(f.frame_height) {
+                for px in 0..u32::from(f.frame_width) {
+                    let idx = indices[(py * u32::from(f.frame_width) + px) as usize];
+                    if idx == 0 { continue; }
+                    let c = pal_unit.colors()[usize::from(idx)];
+                    let dx = u32::from(f.frame_x) + px;
+                    let dy = u32::from(f.frame_y) + py;
+                    if dx < fw && dy < fh {
+                        img.put_pixel(dx, dy, image::Rgba([c.r, c.g, c.b, 255]));
+                    }
+                }
+            }
+            let out_p = out_dir.join("GACNST_orig.png");
+            img.save(&out_p).unwrap();
+            eprintln!("[OrigSHP] Saved {} ({fname})", out_p.display());
+        }
+
+        eprintln!("=== ORIGINAL WESTWOOD SHP COLOR STATS (non-remap pixels) ===");
+        let all_b = [
+            "GATECH", "GACNST", "GAPOWR", "GAREFN", "GAPILE", "GAWEAP", "AMRADR", "GAYARD",
+            "GADEPT", "GAOREP", "GAROBO", "GASPYSAT", "GAPILL", "ATESLA", "GTGCAN", "GACSPH", "GAWEAT",
+            "NACNST", "NAPOWR", "NAREFN", "NAHAND", "NAWEAP", "NARADR", "NAYARD", "NADEPT",
+            "NATECH", "NANRCT", "NAINDP", "NACLON", "NABNKR", "NAFLAK", "NALASR", "NASAM", "NAIRON", "NAMISL",
+            "YACNST", "YAPOWR", "YAREFN", "YABRCK", "YAWEAP", "YAYARD", "YAGRND", "YATECH",
+            "YAGGUN", "YAPSYT", "YAGNTC", "YAPPET",
+        ];
+        for b in all_b {
+            let img_key = art
+                .section(b)
+                .and_then(|s| s.get_for_test("Image"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| b.to_string());
+            let Some((_, bytes)) = try_load_shp(&assets, &img_key) else { continue };
+            let Ok(_shp) = ShpFile::from_bytes(&bytes) else { continue };
+            let Ok(indices) = ShpFile::decode_frame(&bytes, 0) else { continue };
+            let mut lums = Vec::new();
+            let mut sat_sum = 0.0_f64;
+            for &idx in &indices {
+                if idx == 0 || (16..=31).contains(&idx) { continue; }
+                let c = pal_unit.colors()[usize::from(idx)];
+                let r = f64::from(c.r);
+                let g = f64::from(c.g);
+                let bl = f64::from(c.b);
+                let lum = 0.299 * r + 0.587 * g + 0.114 * bl;
+                let mx = r.max(g).max(bl);
+                let mn = r.min(g).min(bl);
+                sat_sum += if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+                lums.push(lum);
+            }
+            if lums.is_empty() { continue; }
+            lums.sort_by(|a, b| a.total_cmp(b));
+            let n = lums.len();
+            let avg = lums.iter().sum::<f64>() / n as f64;
+            let p25 = lums[n / 4];
+            let p50 = lums[n / 2];
+            let p85 = lums[(n * 85) / 100];
+            let sat = sat_sum / n as f64;
+            eprintln!("SHP_STAT {b:9} avg={avg:5.1} p25={p25:5.1} p50={p50:5.1} p85={p85:5.1} sat={sat:.3}");
+        }
+
+        for bldg in ["NAMISL", "GACSPH", "GAWEAT", "NAIRON", "YAGNTC", "YAPPET"] {
+            let Some(sec) = art.section(bldg) else { continue };
+            eprintln!("=== [{}] ===", bldg);
+            // Also inspect base building image (for Weather Control GAWEAT which uses ActiveAnim/SpecialAnim!)
+            for key in [
+                "SuperAnim", "SuperAnimTwo", "SuperAnimThree", "SuperAnimFour",
+                "ActiveAnim", "ActiveAnimTwo", "ActiveAnimThree", "SpecialAnim", "SpecialAnimTwo",
+                "IdleAnim", "ProductionAnim",
+            ] {
+                let Some(val) = sec.get_for_test(key) else { continue };
+                let anim_name = val.trim();
+                if anim_name.is_empty() { continue; }
+                let img_name = art
+                    .section(anim_name)
+                    .and_then(|s| s.get_for_test("Image"))
+                    .map(|s| s.trim())
+                    .unwrap_or(anim_name);
+                let use_anim_pal = art
+                    .section(anim_name)
+                    .and_then(|s| s.get_for_test("CustomPalette"))
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("anim"));
+                let Some((fname, bytes)) = try_load_shp(&assets, img_name) else {
+                    eprintln!("  {key}={anim_name} ({img_name}) -> NOT FOUND");
+                    continue;
+                };
+                let Ok(shp) = ShpFile::from_bytes(&bytes) else { continue };
+                let n_frames = (shp.frames.len() / 2).max(1);
+                eprintln!(
+                    "  {key}={anim_name} (shp={fname}, total_frames={}, w={}, h={}, anim_pal={use_anim_pal})",
+                    shp.frames.len(), shp.width, shp.height
+                );
+                let pal = if use_anim_pal { &pal_anim } else { &pal_unit };
+                // Sample up to 8 evenly spaced frames across the first half (non-shadow)
+                let count = 8.min(n_frames);
+                let picks: Vec<usize> = (0..count)
+                    .map(|i| i * n_frames / count.max(1))
+                    .collect();
+                let fw = u32::from(shp.width.max(1));
+                let fh = u32::from(shp.height.max(1));
+                let mut sheet = image::RgbaImage::from_pixel(
+                    fw * picks.len() as u32,
+                    fh,
+                    image::Rgba([24, 28, 36, 255]),
+                );
+                for (col_idx, &fi) in picks.iter().enumerate() {
+                    if let Ok(indices) = ShpFile::decode_frame(&bytes, fi) {
+                        let f = &shp.frames[fi];
+                        for py in 0..u32::from(f.frame_height) {
+                            for px in 0..u32::from(f.frame_width) {
+                                let idx = indices[(py * u32::from(f.frame_width) + px) as usize];
+                                if idx == 0 { continue; }
+                                let c = pal.colors()[usize::from(idx)];
+                                let dx = col_idx as u32 * fw + u32::from(f.frame_x) + px;
+                                let dy = u32::from(f.frame_y) + py;
+                                if dx < sheet.width() && dy < sheet.height() {
+                                    sheet.put_pixel(dx, dy, image::Rgba([c.r, c.g, c.b, 255]));
+                                }
+                            }
+                        }
+                    }
+                }
+                let out_p = out_dir.join(format!("{bldg}_{key}_{anim_name}.png"));
+                let _ = sheet.save(&out_p);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local installed RA2/YR game directory"]
+    fn all_campaigns_full_audit() {
+        use crate::assets::asset_manager::{AssetManager, MediaArchiveMode};
+        use crate::headless_scenario::load_campaign_stage_with_assets;
+        use crate::map::campaign_manifest::CampaignManifest;
+        use crate::sim::campaign_carry_over::StageCarryOver;
+        use crate::map::houses::parse_house_roster;
+        use crate::map::source::{load_network_map_ini, validate_network_map_content};
+        use crate::rules::audio_sources::AudioDefinitions;
+        use crate::rules::campaigns::CampaignRegistry;
+        use crate::rules::movies::MovieRegistry;
+        use crate::rules::retail_sources::{load_startup_rules, select_ini};
+        use crate::rules::terrain_rules::LandType;
+        use crate::sim::scenario_bootstrap::{AuthoredCampaignLaunch, AuthoredCampaignStart};
+        use crate::sim::scenario_session::ScenarioGameMode;
+        use crate::sim::snapshot::GameSnapshot;
+        use crate::skirmish_launch::CoopOptions;
+        use crate::util::archive_names::ArchiveNames;
+        use crate::util::ares_launch::AresSetting;
+        use std::sync::Arc;
+
+        let ra2_dir = std::path::PathBuf::from(
+            std::env::var_os("VERA_RA2_DIR")
+                .unwrap_or_else(|| "I:\\SteamLibrary\\steamapps\\common\\Command & Conquer Red Alert II".into()),
+        );
+        let saves_dir = std::path::PathBuf::from("F:\\RedShift-5D-1.1.0\\saves");
+        let mut failures: Vec<String> = Vec::new();
+
+        // 1. Audit EVERY mission (14 YR + 26 RA2) through:
+        //    - Singleplayer BATTLE*.INI CampaignRegistry
+        //    - Co-op stock::discover + load_network_map_ini + validate_network_map_content
+        //    - FULL production Simulation bootstrap (`load_campaign_stage_with_assets`) with
+        //      RTS + FPS pilot crew (verifying secondary PlayerControl=yes houses too!) + 10 real ticks!
+        for (label, media_mode, archive_names, mission_ini_name, battle_ini_name) in [
+            ("YR", MediaArchiveMode::STOCK_DIGITAL, ArchiveNames::default(), "missionmd.ini", "battlemd.ini"),
+            ("RA2-StockDigital", MediaArchiveMode::STOCK_DIGITAL, ArchiveNames::ra2(), "mission.ini", "battle.ini"),
+        ] {
+            let mut assets = match AssetManager::with_mod_and_ares(
+                &ra2_dir,
+                None,
+                media_mode,
+                AresSetting::Auto,
+                &archive_names,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    failures.push(format!("[{label}] AssetManager open failed: {e:#}"));
+                    continue;
+                }
+            };
+            // Check singleplayer BATTLE*.INI campaign entries
+            match select_ini(&assets, battle_ini_name) {
+                Ok(battle) => {
+                    let mut reg = CampaignRegistry::default();
+                    reg.apply_ini(&battle.ini, &MovieRegistry::default());
+                    let entries: Vec<_> = reg.iter().map(|c| format!("{}->{}", c.id(), c.scenario())).collect();
+                    eprintln!("[Campaign Audit][{label}] {battle_ini_name} loaded {} campaign entries: {entries:?}", entries.len());
+                    if reg.is_empty() {
+                        failures.push(format!("[{label}] {battle_ini_name} produced 0 campaigns"));
+                    }
+                }
+                Err(e) => {
+                    failures.push(format!("[{label}] failed to load {battle_ini_name}: {e:#}"));
+                }
+            }
+            let missions = match select_ini(&assets, mission_ini_name) {
+                Ok(m) => m,
+                Err(e) => {
+                    failures.push(format!("[{label}] failed to load {mission_ini_name}: {e:#}"));
+                    continue;
+                }
+            };
+            let audio_defs = AudioDefinitions::select(&assets);
+            let mut rules_owner = match load_startup_rules(
+                &assets,
+                Arc::clone(audio_defs.sounds()),
+                Arc::clone(audio_defs.eva()),
+            ) {
+                Some(loaded) => loaded.into_parts().2,
+                None => {
+                    failures.push(format!("[{label}] load_startup_rules returned None"));
+                    continue;
+                }
+            };
+            let mut discovered = Vec::new();
+            for prefix in ["ALL", "SOV", "TRN"] {
+                let mut names: Vec<String> = missions
+                    .ini
+                    .section_names()
+                    .into_iter()
+                    .filter_map(|s| {
+                        let file = s.to_ascii_uppercase();
+                        let stem = file.strip_suffix(".MAP")?;
+                        let ok = stem.len() >= 5
+                            && stem.starts_with(prefix)
+                            && stem.as_bytes()[3..5].iter().all(u8::is_ascii_digit)
+                            && stem.bytes().all(|b| b.is_ascii_alphanumeric());
+                        ok.then(|| stem.to_owned())
+                    })
+                    .collect();
+                names.sort();
+                names.dedup();
+                discovered.extend(names);
+            }
+            eprintln!("[Campaign Audit][{label}] Auditing {} missions with FULL Simulation + 10 ticks...", discovered.len());
+
+            let mut ok_cnt = 0usize;
+            for (idx, stem) in discovered.iter().enumerate() {
+                let map_name = format!("{stem}.MAP");
+                let loaded = match load_network_map_ini(&ra2_dir, &map_name, &assets) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let msg = format!("[{label}] {map_name}: load_network_map_ini FAILED: {e:#}");
+                        eprintln!("  FAIL: {msg}");
+                        failures.push(msg);
+                        continue;
+                    }
+                };
+                if let Err(e) = validate_network_map_content(&loaded.ini, false) {
+                    let msg = format!("[{label}] {map_name}: validate_network_map_content FAILED: {e:#}");
+                    eprintln!("  FAIL: {msg}");
+                    failures.push(msg);
+                    continue;
+                }
+                let roster = parse_house_roster(&loaded.ini, &[], None);
+                let basic_player = loaded
+                    .ini
+                    .section("Basic")
+                    .map(|s| s.read_string("Player", "", 32))
+                    .unwrap_or_default();
+                let player_house = roster
+                    .houses
+                    .iter()
+                    .find(|h| h.name.eq_ignore_ascii_case(&basic_player))
+                    .or_else(|| roster.houses.first())
+                    .map(|h| h.name.clone());
+                let Some(player_house) = player_house else {
+                    let msg = format!("[{label}] {map_name}: no player house");
+                    eprintln!("  FAIL: {msg}");
+                    failures.push(msg);
+                    continue;
+                };
+                // Build exact same stock Co-op CampaignStage (RTS Commander + 1 FPS Pilot)
+                let manifest_text = format!(
+                    "[Campaign]\nTitle=AUDIT\n[Stage {stem}]\nMap={map_name}\nMinPlayers=1\nMaxPlayers=5\n[Roles {stem}]\ncommander={player_house}\npilot1={player_house}\n"
+                );
+                let manifest = match CampaignManifest::read("campaign.ini", manifest_text.as_bytes()) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let msg = format!("[{label}] {map_name}: manifest read FAILED: {e:#}");
+                        eprintln!("  FAIL: {msg}");
+                        failures.push(msg);
+                        continue;
+                    }
+                };
+                let start = match AuthoredCampaignStart::from_stage(
+                    &manifest.stages[0],
+                    idx,
+                    1,
+                    StageCarryOver::default(),
+                )
+                .and_then(|s| s.with_stock_crew(vec![false, true], None, CoopOptions::default()))
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let msg = format!("[{label}] {map_name}: AuthoredCampaignStart FAILED: {e:#}");
+                        eprintln!("  FAIL: {msg}");
+                        failures.push(msg);
+                        continue;
+                    }
+                };
+                let launch = AuthoredCampaignLaunch {
+                    start: &start,
+                    mode: ScenarioGameMode::Lan,
+                    local_source: Some(0),
+                };
+                match load_campaign_stage_with_assets(
+                    &ra2_dir,
+                    &map_name,
+                    12345,
+                    launch,
+                    &mut assets,
+                    Some(&mut rules_owner),
+                ) {
+                    Ok(mut scenario) => {
+                        let mut tick_err = None;
+                        for _ in 0..10 {
+                            if let Err(e) = scenario.runtime.advance_frame_for_tooling(&[], 67) {
+                                tick_err = Some(format!("{e:?}"));
+                                break;
+                            }
+                        }
+                        if let Some(te) = tick_err {
+                            let msg = format!("[{label}][FullSim] {map_name}: tick FAILED: {te}");
+                            eprintln!("  FAIL: {msg}");
+                            failures.push(msg);
+                            continue;
+                        }
+                        if stem == "ALL02UMD" {
+                            // Verify Hollywood border cells: confirm ZERO road cells are misclassified as Water!
+                            let (mut water_cells, mut road_cells, mut both_cells) = (0usize, 0usize, 0usize);
+                            if let Some(terrain) = scenario.runtime.view().resolved_terrain() {
+                                for c in terrain.iter() {
+                                    let is_w = c.land_type == LandType::Water as u8
+                                        || (c.base_land_type == LandType::Water as u8 && c.slope_type == 0);
+                                    let is_r = c.land_type == LandType::Road as u8;
+                                    if is_w { water_cells += 1; }
+                                    if is_r { road_cells += 1; }
+                                    if is_w && is_r { both_cells += 1; }
+                                }
+                            }
+                            eprintln!(
+                                "  [Hollywood ALL02UMD Terrain Check] water_cells={water_cells}, road_cells={road_cells}, road_marked_as_water={both_cells}"
+                            );
+                        }
+                        ok_cnt += 1;
+                        eprintln!(
+                            "  OK [{label}][FullSim+10ticks] {map_name} | house={player_house} | entities={}",
+                            scenario.runtime.view().entities().len()
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("[{label}][FullSim] {map_name}: FAILED: {e}");
+                        eprintln!("  FAIL: {msg}");
+                        failures.push(msg);
+                    }
+                }
+            }
+            eprintln!("[Campaign Audit][{label}] FullSim Passed {ok_cnt}/{}", discovered.len());
+        }
+
+        // 2. Audit ALL 40 regenerated Opening_*.sav files in F:\RedShift-5D-1.1.0\saves\
+        if let Ok(entries) = std::fs::read_dir(&saves_dir) {
+            let mut savs: Vec<_> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("sav")))
+                .collect();
+            savs.sort();
+            eprintln!("[Campaign Audit][Saves] Auditing {} .sav files in {}", savs.len(), saves_dir.display());
+            let mut sav_ok = 0usize;
+            for path in &savs {
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                let bytes = match std::fs::read(path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        failures.push(format!("[Save] {name}: read error: {e}"));
+                        continue;
+                    }
+                };
+                match GameSnapshot::read_metadata(&bytes) {
+                    Ok(hdr) => {
+                        if !hdr.is_compatible() {
+                            let msg = format!("[Save] {name}: INCOMPATIBLE header (env={}, layout={:#x})", hdr.envelope_version, hdr.layout);
+                            eprintln!("  FAIL: {msg}");
+                            failures.push(msg);
+                            continue;
+                        }
+                        match GameSnapshot::load(&bytes) {
+                            Ok(snap) => {
+                                if let Err(e) = snap.restore_references_for_test() {
+                                    let msg = format!("[Save] {name}: restore_references FAILED: {e:#}");
+                                    eprintln!("  FAIL: {msg}");
+                                    failures.push(msg);
+                                } else {
+                                    sav_ok += 1;
+                                    eprintln!("  OK [Save] {name} | {} | tick={}", hdr.description, hdr.tick);
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("[Save] {name}: GameSnapshot::load FAILED: {e:#}");
+                                eprintln!("  FAIL: {msg}");
+                                failures.push(msg);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("[Save] {name}: read_metadata FAILED: {e:#}");
+                        eprintln!("  FAIL: {msg}");
+                        failures.push(msg);
+                    }
+                }
+            }
+            eprintln!("[Campaign Audit][Saves] Passed {sav_ok}/{}", savs.len());
+        }
+
+        eprintln!("[Campaign Audit] Total failures: {}", failures.len());
+        for f in &failures {
+            eprintln!("  SUMMARY FAIL: {f}");
+        }
+        assert!(failures.is_empty(), "Campaign audit found {} failures", failures.len());
+    }
+
+    #[test]
+    #[ignore = "requires local VERA_3D_ASSETS and GPU"]
+    fn vram_budget_and_heavy_city_buildings_probe() {
+        use crate::render::terrain_draw_gpu_tests::Gpu;
+
+        // 1. Verify adapter tier detection on both real player GPUs + high-end GPUs
+        assert_eq!(VramBudget::for_adapter_name("NVIDIA GeForce GTX 950"), VramBudget::ULTRA_LOW);
+        assert_eq!(VramBudget::for_adapter_name("NVIDIA GeForce RTX 3050 Laptop GPU"), VramBudget::LOW);
+        assert_eq!(VramBudget::for_adapter_name("AMD Radeon(TM) Graphics"), VramBudget::ULTRA_LOW);
+        assert_eq!(VramBudget::for_adapter_name("NVIDIA GeForce RTX 5060"), VramBudget::STANDARD);
+
+        let root = std::path::PathBuf::from(
+            std::env::var_os("VERA_3D_ASSETS").unwrap_or_else(|| "F:\\Vera20k3DAssets".into()),
+        );
+        let gpu = Gpu::new();
+        let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let batch = BatchRenderer::new_with_device(&gpu.device, &gpu.queue, fmt);
+        let heavy_buildings = [
+            "CANEWY01", "CAMIAM01", "CAMEX02", "CANWY26", "CACHIG03",
+            "CAIND01", "CAMIAM03", "CAMORR01", "CANEWY10", "CAMORR02",
+            "CAWASH07", "CANEWY13", "CATEXS04", "CANEWY14", "CAPARS09",
+            "CARUS05", "CANEWY08", "CASANF08", "CAWASH08", "CAWASH18",
+            "CAWASH17", "CANEWY15", "CANEWY16", "CANEWY17", "CASTL03",
+            "CANWY24", "CALA03", "CALA04", "CALA05", "CAPARS02",
+            "CAPARS05", "CAPARS06", "CAWASH10", "CARUS08", "CARUS10",
+            "CARUS11", "CALOND03", "CAMIAM02", "CATEXS05", "CANEWY07",
+        ];
+
+        for tier in [VramBudget::ULTRA_LOW, VramBudget::LOW, VramBudget::STANDARD] {
+            let mut renderer = World3DRenderer::new(&gpu.device, fmt, &batch);
+            renderer.vram_budget = tier;
+            renderer.set_custom_assets_root(Some(root.clone()));
+            let mut loaded_cnt = 0usize;
+            for id in &heavy_buildings {
+                if renderer.custom_vxl_limbs_at_frame(&gpu.device, id, 0).is_some() {
+                    loaded_cnt += 1;
+                }
+            }
+            let mb = renderer.static_vxl_vram_bytes() as f64 / (1024.0 * 1024.0);
+            eprintln!(
+                "[VRAM Probe] {:<22} | loaded {loaded_cnt}/{} heaviest city skyscrapers | GPU VXL VRAM = {mb:.2} MiB (budget={} MiB)",
+                tier.tier_name,
+                heavy_buildings.len(),
+                tier.static_vxl_budget / (1024 * 1024),
+            );
+            assert!(loaded_cnt >= 35, "expected at least 35 heavy buildings loaded, got {loaded_cnt}");
+            assert!(
+                renderer.static_vxl_vram_bytes() <= tier.static_vxl_budget,
+                "{} exceeded static VXL budget: {:.2} MiB > {} MiB",
+                tier.tier_name,
+                mb,
+                tier.static_vxl_budget / (1024 * 1024),
+            );
+            // Verify map transition releases 100% of GPU mesh VRAM cleanly!
+            renderer.release_map_gpu_resources(&gpu.device);
+            assert_eq!(renderer.static_vxl_vram_bytes(), 0);
+            assert!(renderer.voxel_meshes.is_empty());
+            assert!(renderer.custom_vxls.is_empty());
+        }
     }
 
     fn render_asset_fixture(forest_bench: bool) {

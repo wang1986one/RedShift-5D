@@ -467,22 +467,36 @@ impl McEnvironmentState {
         let mut key_rgb = lerp3(night_col, day_col, daylight);
         key_rgb = lerp3(key_rgb, dusk_col, twilight * 0.85);
 
-        let rain_dim = if matches!(self.weather, McWeatherKind::Rain | McWeatherKind::Storm) {
-            self.weather_intensity
-                * if self.weather == McWeatherKind::Storm {
-                    0.56
-                } else {
-                    0.34
-                }
+        let is_precip = matches!(
+            self.weather,
+            McWeatherKind::Rain | McWeatherKind::Storm | McWeatherKind::Snow
+        );
+        let rain_dim = if is_precip {
+            let w_int = self.weather_intensity.clamp(0.0, 1.0);
+            let curve = smoothstep(0.0, 0.25, w_int) * (0.76 + 0.24 * w_int);
+            let base = match self.weather {
+                McWeatherKind::Storm => 0.98,
+                McWeatherKind::Rain => 0.84,
+                McWeatherKind::Snow => 0.74,
+                McWeatherKind::Clear => 0.0,
+            };
+            (base * curve).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let overcast_col = lerp3([0.36, 0.44, 0.58], [0.68, 0.75, 0.86], daylight);
-        key_rgb = lerp3(key_rgb, overcast_col, rain_dim * 0.72);
+        let is_storm = self.weather == McWeatherKind::Storm;
+        let overcast_col = lerp3(
+            lerp3([0.24, 0.30, 0.42], [0.54, 0.60, 0.68], daylight),
+            lerp3([0.16, 0.21, 0.31], [0.36, 0.41, 0.49], daylight),
+            if is_storm { 1.0 } else { 0.0 },
+        );
+        key_rgb = lerp3(key_rgb, overcast_col, (rain_dim * 1.05).clamp(0.0, 0.96));
 
         let night_lift = pack.night_brightness.clamp(0.4, 2.0);
-        let key_strength = lerp(0.58 * night_lift, 1.18, daylight) * (1.0 - rain_dim * 0.42);
-        let sky_ambient = lerp(0.40 * night_lift, 0.96, daylight) * pack.ambient_boost;
+        let key_strength = lerp(0.58 * night_lift, 1.18, daylight) * (1.0 - rain_dim * 0.64);
+        let sky_ambient = lerp(0.40 * night_lift, 0.96, daylight)
+            * pack.ambient_boost
+            * (1.0 - rain_dim * 0.22);
 
         // Atmospheric fog tint shifts vividly with time of day and weather using the pack's real colors
         let day_fog = pack.fog_color;
@@ -493,9 +507,14 @@ impl McEnvironmentState {
         ];
         let night_fog = [0.09, 0.14, 0.26];
         let mut fog_tint = lerp3(night_fog, day_fog, daylight);
-        fog_tint = lerp3(fog_tint, dusk_fog, twilight * 0.78);
-        let storm_fog = lerp3([0.075, 0.105, 0.175], [0.28, 0.34, 0.44], daylight);
-        fog_tint = lerp3(fog_tint, storm_fog, rain_dim * 0.85);
+        fog_tint = lerp3(fog_tint, dusk_fog, twilight * 0.78 * (1.0 - rain_dim * 0.75));
+        let rain_fog_day = if is_storm {
+            [0.16, 0.19, 0.25]
+        } else {
+            [0.29, 0.33, 0.39]
+        };
+        let storm_fog = lerp3([0.055, 0.075, 0.125], rain_fog_day, daylight);
+        fog_tint = lerp3(fog_tint, storm_fog, (rain_dim * 1.08).clamp(0.0, 0.96));
 
         McCelestialState {
             true_sun_dir: [true_sun[0], true_sun[1], true_sun[2], 0.0],

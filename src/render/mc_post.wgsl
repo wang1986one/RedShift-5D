@@ -164,11 +164,14 @@ fn compute_contact_ssao(uv: vec2<f32>, px_pos: vec2<f32>, w_c: vec3<f32>, dist: 
 
     let rot = post_ign(px_pos) * 6.2831853;
     let rad_px = clamp(32.0 / max(dist, 2.0), 3.2, 20.0);
+    // Medium quality (`strength < 0.60`) uses 6 rotated Vogel taps; High/Ultra uses 12 taps.
+    let tap_count = select(6, 12, strength >= 0.60);
     var occ = 0.0;
     const GOLDEN: f32 = 2.3999632;
     for (var i = 0; i < 12; i = i + 1) {
+        if i >= tap_count { break; }
         let fi = f32(i) + 0.5;
-        let r = sqrt(fi / 12.0) * rad_px;
+        let r = sqrt(fi / f32(tap_count)) * rad_px;
         let a = fi * GOLDEN + rot;
         let s_uv = clamp(uv + vec2<f32>(cos(a), sin(a)) * r * texel, vec2<f32>(0.001), vec2<f32>(0.999));
         let s_d = load_depth_uv(s_uv);
@@ -188,7 +191,7 @@ fn compute_contact_ssao(uv: vec2<f32>, px_pos: vec2<f32>, w_c: vec3<f32>, dist: 
         }
     }
     let dist_fade = 1.0 - smoothstep(38.0, 68.0, dist);
-    return clamp(1.0 - (occ / 12.0) * strength * 1.92 * dist_fade, 0.38, 1.0);
+    return clamp(1.0 - (occ / f32(tap_count)) * strength * 1.92 * dist_fade, 0.38, 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -531,8 +534,9 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     // 4. True 3D World-Distance Exponential Aerial Perspective Fog
     // Applied identically to BOTH playable terrain/water AND outer infinite landscape/ocean,
     // kept crisp and clear near/mid-range so extended outer terrain stays visible (never pea-soup!).
+    // Disabled on Lunar vacuum maps (`theater > 3.5`) so craters meet starry black space cleanly.
     let fog_dens = u.atmos.x;
-    if fog_dens > 0.002 && has_fog_surface {
+    if fog_dens > 0.002 && has_fog_surface && u.shadow_tint.w <= 3.5 {
         let fog_start = 26.0;
         let eff_dist = max(world_dist - fog_start, 0.0);
         let height_atten = exp(-max(w_pos.y - 0.5, 0.0) * 0.14);
@@ -557,14 +561,15 @@ fn fs_mc_composite(in: VsOut) -> @location(0) vec4<f32> {
     let tint = mix(u.shadow_tint.rgb, u.highlight_tint.rgb, smoothstep(0.15, 0.82, l));
     col *= tint;
 
-    // 8. Saturation + vibrance (protects already-saturated colors)
+    // 8. Saturation + vibrance (protects already-saturated colors; softly mutes sunny vibrancy in overcast rain/storm)
     let sat = u.grade.z;
     let vib = u.grade.w;
     let grey = vec3<f32>(luma(col));
     let max_c = max(max(col.r, col.g), col.b);
     let min_c = min(min(col.r, col.g), col.b);
     let chroma = max_c - min_c;
-    let eff_sat = max(sat + vib * (1.0 - chroma), 0.0);
+    let overcast_sat_mul = 1.0 - clamp(u.celestial.w, 0.0, 1.0) * 0.20;
+    let eff_sat = max((sat + vib * (1.0 - chroma)) * overcast_sat_mul, 0.0);
     col = clamp(mix(grey, col, eff_sat), vec3<f32>(0.0), vec3<f32>(1.0));
 
     // 9. True 3D Depth-Occluded Volumetric Rain & Snow (4 world-space cylindrical shells + distant rain mist!)

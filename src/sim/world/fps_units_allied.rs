@@ -4462,6 +4462,78 @@ Warhead=SA
     }
 
     #[test]
+    fn apoc_and_elite_destroyer_fire_full_burst_counts() {
+        let ini = "\
+            [VehicleTypes]\n0=APOC\n1=DEST\n\
+            [Projectiles]\n0=Cannon\n1=Invisible\n\
+            [Warheads]\n0=AP\n1=SA\n\
+            [AP]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+            [SA]\nVerses=100%,100%,100%,100%,100%,100%,100%,100%,100%,100%,100%\n\
+            [Cannon]\nArcing=yes\n\
+            [Invisible]\nInviso=yes\n\
+            [120mmx]\nDamage=100\nROF=70\nRange=7\nBurst=2\nProjectile=Cannon\nWarhead=AP\n\
+            [120mmxE]\nDamage=100\nROF=70\nRange=7\nBurst=4\nProjectile=Cannon\nWarhead=AP\n\
+            [APOC]\nStrength=800\nArmor=heavy\nSpeed=4\nPrimary=120mmx\nElitePrimary=120mmxE\nTurret=yes\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n\
+            [155mm]\nDamage=60\nROF=50\nRange=8\nBurst=1\nProjectile=Invisible\nWarhead=SA\n\
+            [155mmE]\nDamage=60\nROF=50\nRange=8\nBurst=2\nProjectile=Invisible\nWarhead=SA\n\
+            [DEST]\nStrength=600\nArmor=heavy\nSpeed=4\nNaval=yes\nPrimary=155mm\nElitePrimary=155mmE\nTurret=yes\nLocomotor={4A582741-9839-11d1-B709-00A024DDAFD1}\n";
+        let (mut sim, rules, _registry) =
+            crate::sim::world::entry_test_fixture::fixture_with_rules(ini);
+        let russians = sim.interner.intern("Russians");
+        sim.houses
+            .register(HouseState::new(russians, 0, None, true, 10_000, 10));
+
+        // 1. Normal Apocalypse Tank (`120mmx`, Burst=2) -> fires 2 twin-barrel shells immediately!
+        let apoc = spawn(&mut sim, &rules, "APOC", "Russians", 10, 10);
+        sim.set_fps_controlled_entity(Some(apoc));
+        sim.fps_fire_cooldown_ticks = 0;
+        let _ = sim.spawn_fps_bullet_with_target(
+            apoc, None, [10.5, 0.7, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.8, 0.2], false,
+        );
+        assert_eq!(sim.fps_bullets().len(), 2, "Normal APOC must fire 2 shells per trigger");
+
+        // 2. 3-star Elite Apocalypse Tank (`120mmxE`, Burst=4) -> 2 shells on tick 0 + 2 shells at tick 3 = 4!
+        sim.fps_bullets.clear();
+        sim.fps_salvos.clear();
+        sim.substrate.entities.get_mut(apoc).unwrap().veterancy = crate::sim::combat::veterancy::Veterancy::new(200);
+        sim.fps_fire_cooldown_ticks = 0;
+        let _ = sim.spawn_fps_bullet_with_target(
+            apoc, None, [10.5, 0.7, 10.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.8, 0.2], false,
+        );
+        assert_eq!(sim.fps_bullets().len(), 2, "Elite APOC launches first twin pair immediately");
+        assert_eq!(sim.fps_salvos.len(), 1, "Elite APOC schedules second twin pair");
+        for _ in 0..3 {
+            sim.step_fps_salvos(&rules);
+        }
+        assert_eq!(sim.fps_bullets().len(), 4, "Elite APOC must fire 4 total shells (2 + 2)");
+
+        // 3. Normal Destroyer (`155mm`, Burst=1) -> 1 shell; 3-star Elite Destroyer (`155mmE`, Burst=2) -> 2 shells!
+        let dest = spawn(&mut sim, &rules, "DEST", "Russians", 16, 16);
+        sim.set_fps_controlled_entity(Some(dest));
+        sim.fps_bullets.clear();
+        sim.fps_salvos.clear();
+        sim.fps_fire_cooldown_ticks = 0;
+        let _ = sim.spawn_fps_bullet_with_target(
+            dest, None, [16.5, 0.6, 16.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.8, 0.2], false,
+        );
+        assert_eq!(sim.fps_bullets().len(), 1, "Normal DEST fires 1 shell");
+        assert!(sim.fps_salvos.is_empty());
+
+        sim.fps_bullets.clear();
+        sim.substrate.entities.get_mut(dest).unwrap().veterancy = crate::sim::combat::veterancy::Veterancy::new(200);
+        sim.fps_fire_cooldown_ticks = 0;
+        let _ = sim.spawn_fps_bullet_with_target(
+            dest, None, [16.5, 0.6, 16.5], [1.0, 0.0, 0.0], &rules, [1.0, 0.8, 0.2], false,
+        );
+        assert_eq!(sim.fps_bullets().len(), 1, "Elite DEST launches first shell immediately");
+        assert_eq!(sim.fps_salvos.len(), 1, "Elite DEST schedules second burst shell");
+        for _ in 0..3 {
+            sim.step_fps_salvos(&rules);
+        }
+        assert_eq!(sim.fps_bullets().len(), 2, "Elite DEST must fire 2 total shells");
+    }
+
+    #[test]
     fn garrisoned_infantry_keeps_embarked_host_and_fires_weapon() {
         let ini = "\
             [InfantryTypes]\n0=GI\n\

@@ -412,6 +412,10 @@ pub struct Vfx3dState {
     // Freeze the firing pose on the first visible sample. Never drag a
     // launched projectile around as the pilot turns or the gun recoils.
     fps_launches: HashMap<MissileTrailId, (Vec3, bool)>,
+    /// Tracks each Nuclear Missile Silo (`NAMISL`) entity's last timestamp while a live
+    /// ascending nuke projectile is clearing the launch shaft, so the twin blast doors
+    /// stay wide open during liftoff and only swing shut smoothly AFTER the rocket clears!
+    pub nuke_silo_launch_open: HashMap<u64, f64>,
     rng_seed: u64,
 }
 
@@ -442,6 +446,7 @@ impl Default for Vfx3dState {
             last_tread_pos: HashMap::new(),
             fps_shots: Vec::new(),
             fps_launches: HashMap::new(),
+            nuke_silo_launch_open: HashMap::new(),
             rng_seed: 0x5EED_3D7F_A2B1_C903,
         }
     }
@@ -3648,6 +3653,509 @@ pub fn push_magnetron_ribbon_3d_ex(
         prev_core = base_pt;
         prev_w1 = cur_w1;
         prev_w2 = cur_w2;
+    }
+}
+
+/// Emit the Iron Curtain (`NAIRON`) 1-minute charging & ready 3D VFX:
+/// dense cascading white energy filaments pouring downward from the crimson-red sphere
+/// onto the central containment ring, plus subtle crimson-white plasma shimmer.
+#[allow(clippy::too_many_arguments)]
+pub fn push_iron_curtain_ready_fx(
+    out: &mut Vec<FxVertex3D>,
+    orb_center: Vec3,
+    base_center: Vec3,
+    orb_radius: f32,
+    cam_forward: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    t_anim: f32,
+    intensity: f32,
+    seed: u64,
+) {
+    let charge = intensity.clamp(0.0, 1.0);
+    if charge <= 0.02 {
+        return;
+    }
+    let top_y = orb_center.y - orb_radius * 0.14;
+    let bot_y = base_center.y;
+    let span_y = (top_y - bot_y).max(0.15);
+    let r_top = orb_radius * 0.88;
+    let r_bot = orb_radius * 0.72;
+
+    // 36 dense white cascading filaments pouring rapidly downward from the glowing red orb
+    const STREAMS: usize = 36;
+    for i in 0..STREAMS {
+        let fi = i as f32;
+        let h0 = hash_signed(seed, i as u64, 11) * 0.5 + 0.5;
+        let h1 = hash_signed(seed, i as u64, 23) * 0.5 + 0.5;
+        let base_ang = (fi / STREAMS as f32) * std::f32::consts::TAU + h0 * 0.14;
+        let sway = (t_anim * (2.6 + h1 * 1.4) + fi * 0.9).sin() * 0.030;
+        let ang = base_ang + sway;
+        let radial_jitter = 0.76 + 0.28 * h1;
+
+        let dir_xz = Vec3::new(ang.cos(), 0.0, ang.sin());
+        let p_top = Vec3::new(orb_center.x, top_y, orb_center.z)
+            + dir_xz * (r_top * radial_jitter);
+        let p_bot = Vec3::new(base_center.x, bot_y, base_center.z)
+            + dir_xz * (r_bot * radial_jitter);
+
+        // Two staggered white energy pulses cascading downward along each filament
+        for pulse_idx in 0..2 {
+            let spd = 1.75 + 0.75 * h0;
+            let phase = (t_anim * spd + h1 + pulse_idx as f32 * 0.5).fract();
+            let seg_len = 0.38 + 0.18 * charge;
+            let t0 = (phase - seg_len).clamp(0.0, 1.0);
+            let t1 = phase.clamp(0.0, 1.0);
+            if t1 - t0 < 0.03 {
+                continue;
+            }
+            let a = p_top.lerp(p_bot, t0);
+            let b = p_top.lerp(p_bot, t1);
+            let edge_fade = (t1 * std::f32::consts::PI).sin().clamp(0.28, 1.0);
+            let alpha = charge * edge_fade * (0.72 + 0.28 * h0);
+            // Soft crimson-white outer halo
+            push_beam_segment(
+                out,
+                a,
+                b,
+                cam_forward,
+                0.028 * (0.75 + 0.25 * charge),
+                [1.0, 0.38, 0.30, alpha * 0.38],
+            );
+            // Crisp dense pure-white energy line pouring straight down from the red orb
+            push_beam_segment(
+                out,
+                a,
+                b,
+                cam_forward,
+                0.015 * (0.78 + 0.22 * charge),
+                [1.0, 0.99, 0.99, alpha * 0.98],
+            );
+        }
+        // Continuous white filament curtain backbone for unmistakable density
+        if i % 2 == 0 {
+            let backbone_a = charge * (0.30 + 0.14 * (t_anim * 6.0 + fi).sin().abs());
+            push_beam_segment(
+                out,
+                p_top,
+                p_bot,
+                cam_forward,
+                0.010,
+                [1.0, 0.96, 0.96, backbone_a],
+            );
+        }
+    }
+
+    // Glowing white-crimson impact ring where the dense cascade strikes the containment base
+    const RING_SEGS: usize = 20;
+    let ring_r = r_bot * 0.92;
+    let ring_y = bot_y + span_y * 0.04;
+    let ring_pulse = 0.78 + 0.22 * (t_anim * 6.4).sin();
+    for i in 0..RING_SEGS {
+        let a0 = (i as f32 / RING_SEGS as f32) * std::f32::consts::TAU + t_anim * 1.4;
+        let a1 = ((i + 1) as f32 / RING_SEGS as f32) * std::f32::consts::TAU + t_anim * 1.4;
+        let p0 = Vec3::new(base_center.x + a0.cos() * ring_r, ring_y, base_center.z + a0.sin() * ring_r);
+        let p1 = Vec3::new(base_center.x + a1.cos() * ring_r, ring_y, base_center.z + a1.sin() * ring_r);
+        push_beam_segment(
+            out,
+            p0,
+            p1,
+            cam_forward,
+            0.036,
+            [1.0, 0.22, 0.14, 0.45 * charge * ring_pulse],
+        );
+        push_beam_segment(
+            out,
+            p0,
+            p1,
+            cam_forward,
+            0.014,
+            [1.0, 0.92, 0.90, 0.72 * charge * ring_pulse],
+        );
+    }
+    // Subtle crimson aura flare beneath the glowing red sphere
+    push_glow_disc(
+        out,
+        orb_center - Vec3::Y * (orb_radius * 0.18),
+        orb_radius * 1.32,
+        cam_right,
+        cam_up,
+        [1.0, 0.14, 0.08, 0.34 * charge * ring_pulse],
+    );
+}
+
+/// Emit the Weather Control Device (`GAWEAT`) 1-minute charging & ready 3D VFX:
+/// authentic RA2 fine forked electric cyan-white / ice-blue lightning clusters crawling
+/// across the 5 ionized cyan-green spheres and snapping in sharp atmospheric discharges.
+#[allow(clippy::too_many_arguments)]
+pub fn push_weather_control_ready_fx(
+    out: &mut Vec<FxVertex3D>,
+    top_orb: Vec3,
+    outer_orbs: [Vec3; 4],
+    orb_radius: f32,
+    cam_forward: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    t_anim: f32,
+    intensity: f32,
+    seed: u64,
+) {
+    let charge = intensity.clamp(0.0, 1.0);
+    if charge <= 0.02 {
+        return;
+    }
+    let snap = (t_anim * 15.0) as u64;
+
+    // 1. Razor-thin forked high-voltage electric arcs leaping from the 4 outer cyan-green orbs to the top orb
+    for (idx, &outer) in outer_orbs.iter().enumerate() {
+        let s = snap.wrapping_mul(37).wrapping_add(seed).wrapping_add((idx as u64) * 97);
+        let active = (s % 5) < if charge > 0.8 { 4 } else { 3 };
+        if !active {
+            continue;
+        }
+        let to_top = (top_orb - outer).normalize_or_zero();
+        let p_from = outer + to_top * (orb_radius * 0.44) + Vec3::Y * 0.05;
+        let p_to = top_orb - to_top * (orb_radius * 0.78)
+            + Vec3::new(
+                hash_signed(s, 1, 3) * orb_radius * 0.36,
+                hash_signed(s, 2, 5) * orb_radius * 0.32,
+                hash_signed(s, 3, 7) * orb_radius * 0.36,
+            );
+        push_tesla_arc_cluster_3d(
+            out,
+            p_from,
+            p_to,
+            cam_forward,
+            cam_right,
+            cam_up,
+            s,
+            0.78 * charge,
+            0.68,
+            true,
+        );
+    }
+
+    // 2. Crisp branching lightning crawling around the giant top sphere & jumping between adjacent outer spheres
+    for k in 0..3u64 {
+        let s = snap.wrapping_mul(53).wrapping_add(seed ^ 0x4A29).wrapping_add(k * 131);
+        let a0 = ((s % 360) as f32).to_radians();
+        let a1 = a0 + 1.15 + (hash_signed(s, 4, 9) * 0.5 + 0.5) * 1.1;
+        let p0 = top_orb + Vec3::new(a0.cos() * orb_radius * 0.92, hash_signed(s, 5, 11) * orb_radius * 0.45, a0.sin() * orb_radius * 0.92);
+        let p1 = if k == 0 {
+            // Sharp upward/outward atmospheric corona discharge
+            p0 + Vec3::new(a0.cos(), 0.55 + (hash_signed(s, 6, 13) * 0.5 + 0.5) * 0.65, a0.sin()).normalize() * (orb_radius * (1.25 + 0.75 * charge))
+        } else {
+            // Surface-hugging high-voltage arc wrapping around the top orb
+            top_orb + Vec3::new(a1.cos() * orb_radius * 0.95, hash_signed(s, 7, 17) * orb_radius * 0.50, a1.sin() * orb_radius * 0.95)
+        };
+        push_tesla_arc_cluster_3d(
+            out,
+            p0,
+            p1,
+            cam_forward,
+            cam_right,
+            cam_up,
+            s ^ 0x9F11,
+            0.72 * charge,
+            0.62,
+            true,
+        );
+    }
+
+    // Subtle cool cyan-green ionized aura enveloping the top orb
+    let pulse = 0.80 + 0.20 * (t_anim * 7.2).sin();
+    push_glow_disc(
+        out,
+        top_orb,
+        orb_radius * 1.44,
+        cam_right,
+        cam_up,
+        [0.14, 0.96, 0.56, 0.26 * charge * pulse],
+    );
+}
+
+/// Emit the Chronosphere (`GACSPH`) 1-minute charging & ready 3D VFX inside the half-open dome
+/// (authentic RA2 `GACSPH_G`): glowing inner hemispherical teleport orb crackling with electric
+/// white-blue webs, spinning cutaway energy coils along the open arch, and bright cyan floor glow.
+#[allow(clippy::too_many_arguments)]
+pub fn push_chronosphere_ready_fx(
+    out: &mut Vec<FxVertex3D>,
+    core_center: Vec3,
+    chamber_radius: f32,
+    cam_forward: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    t_anim: f32,
+    open_frac: f32,
+    intensity: f32,
+    seed: u64,
+) {
+    let vis = (open_frac * intensity).clamp(0.0, 1.0);
+    if vis <= 0.04 {
+        return;
+    }
+    let pulse = 0.85 + 0.15 * (t_anim * 5.8).sin();
+    let r_base = chamber_radius * (0.76 + 0.24 * open_frac);
+
+    // 1. Glowing Chronosphere inner teleport sphere & bright floor energy spill (`GACSPH_G`)
+    push_glow_disc(
+        out,
+        core_center,
+        r_base * 0.78 * pulse,
+        cam_right,
+        cam_up,
+        [0.14, 0.82, 1.0, 0.58 * vis],
+    );
+    push_glow_disc(
+        out,
+        core_center,
+        r_base * 0.38 * pulse,
+        cam_right,
+        cam_up,
+        [0.88, 0.98, 1.0, 0.92 * vis],
+    );
+    push_star_flare(
+        out,
+        core_center,
+        r_base * 0.72 * pulse,
+        cam_right,
+        cam_up,
+        [0.48, 0.95, 1.0, 0.90 * vis],
+        t_anim * 2.1,
+    );
+    // Cyan ground reflection pool beneath the open front shutter
+    push_shockwave_ring(
+        out,
+        Vec3::new(core_center.x, core_center.y - r_base * 0.42, core_center.z),
+        r_base * 0.96,
+        [0.16, 0.88, 1.0, 0.46 * vis * pulse],
+    );
+
+    // 2. Rotating electric Chronosphere coils framing the exposed teleport core
+    const COIL_SPECS: [(f32, f32, f32, f32); 3] = [
+        (0.94, 0.14, 0.0, 2.8),
+        (0.84, 0.62, 0.25, -3.4),
+        (0.76, -0.58, -0.30, 4.0),
+    ];
+    const RING_SEGS: usize = 24;
+    for (ci, &(rmul, tx, tz, spd)) in COIL_SPECS.iter().enumerate() {
+        let r = r_base * rmul;
+        let spin_yaw = t_anim * spd + ci as f32 * 1.1;
+        let rot = glam::Mat3::from_rotation_y(spin_yaw)
+            * glam::Mat3::from_rotation_x(tx)
+            * glam::Mat3::from_rotation_z(tz);
+        for s in 0..RING_SEGS {
+            let a0 = (s as f32 / RING_SEGS as f32) * std::f32::consts::TAU;
+            let a1 = ((s + 1) as f32 / RING_SEGS as f32) * std::f32::consts::TAU;
+            let p0 = core_center + rot * Vec3::new(a0.cos() * r, 0.0, a0.sin() * r);
+            let p1 = core_center + rot * Vec3::new(a1.cos() * r, 0.0, a1.sin() * r);
+            push_beam_segment(out, p0, p1, cam_forward, 0.030, [0.16, 0.84, 1.0, 0.56 * vis]);
+            push_beam_segment(out, p0, p1, cam_forward, 0.012, [0.88, 0.99, 1.0, 0.92 * vis]);
+        }
+        if ci == 0 {
+            for n_idx in 0..6 {
+                let na = (n_idx as f32 / 6.0) * std::f32::consts::TAU;
+                let np = core_center + rot * Vec3::new(na.cos() * r, 0.0, na.sin() * r);
+                push_star_flare(out, np, 0.12 * vis, cam_right, cam_up, [0.78, 0.98, 1.0, 0.92 * vis], t_anim * 3.0 + n_idx as f32);
+            }
+        }
+    }
+
+    // 3. Intense white-blue chrono-lightning web crackling across the exposed inner orb (`GACSPH_G`)
+    let snap = (t_anim * 14.0) as u64;
+    for k in 0..4u64 {
+        let s = snap.wrapping_mul(41).wrapping_add(seed).wrapping_add(k * 79);
+        let a0 = t_anim * 2.4 + (k as f32) * (std::f32::consts::TAU * 0.25) + hash_signed(s, 1, 2) * 0.4;
+        let a1 = a0 + 1.45;
+        let p0 = core_center + Vec3::new(a0.cos() * r_base * 0.82, hash_signed(s, 2, 3) * r_base * 0.38, a0.sin() * r_base * 0.82);
+        let p1 = core_center + Vec3::new(a1.cos() * r_base * 0.65, hash_signed(s, 3, 5) * r_base * 0.35, a1.sin() * r_base * 0.65);
+        push_tesla_arc_cluster_3d(
+            out,
+            p0,
+            p1,
+            cam_forward,
+            cam_right,
+            cam_up,
+            s,
+            0.74 * vis,
+            0.60,
+            true,
+        );
+    }
+}
+
+/// Emit the Nuclear Missile Silo (`NAMISL`) armed/open launch shaft warm radioactive glow.
+#[allow(clippy::too_many_arguments)]
+pub fn push_nuke_silo_ready_fx(
+    out: &mut Vec<FxVertex3D>,
+    pit_center: Vec3,
+    pit_radius: f32,
+    cam_forward: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    t_anim: f32,
+    open_frac: f32,
+    intensity: f32,
+) {
+    let vis = (open_frac * intensity).clamp(0.0, 1.0);
+    if vis <= 0.04 {
+        return;
+    }
+    let pulse = 0.78 + 0.22 * (t_anim * 4.4).sin();
+    const SEGS: usize = 16;
+    for i in 0..SEGS {
+        let a0 = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / SEGS as f32) * std::f32::consts::TAU;
+        let p0 = pit_center + Vec3::new(a0.cos() * pit_radius, 0.05, a0.sin() * pit_radius);
+        let p1 = pit_center + Vec3::new(a1.cos() * pit_radius, 0.05, a1.sin() * pit_radius);
+        push_beam_segment(
+            out,
+            p0,
+            p1,
+            cam_forward,
+            0.055,
+            [1.0, 0.36, 0.06, 0.42 * vis * pulse],
+        );
+    }
+    push_glow_disc(
+        out,
+        pit_center + Vec3::Y * 0.18,
+        pit_radius * 1.45,
+        cam_right,
+        cam_up,
+        [1.0, 0.42, 0.10, 0.34 * vis * pulse],
+    );
+}
+
+/// Emit Genetic Mutator (`YAGNTC`) / Psychic Dominator (`YAPPET`/`YAPPPT`) 1-minute & ready VFX:
+/// - Genetic Mutator (`YAGNTC_F` authentic YR): vivid **purple-white double-helix spiral** coiling
+///   tightly all the way up the extended spire into a blazing purple-white top plasma orb!
+/// - Psychic Dominator (`YAPPET_G` authentic YR): blazing magenta-purple psychic brain/orb core
+///   pulsing inside the crown cage with violet psychic arcs.
+#[allow(clippy::too_many_arguments)]
+pub fn push_yuri_superweapon_ready_fx(
+    out: &mut Vec<FxVertex3D>,
+    spire_top: Vec3,
+    spire_base: Vec3,
+    radius: f32,
+    cam_forward: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    t_anim: f32,
+    intensity: f32,
+    is_genetic: bool,
+    seed: u64,
+) {
+    let vis = intensity.clamp(0.0, 1.0);
+    if vis <= 0.04 {
+        return;
+    }
+    let pulse = 0.84 + 0.16 * (t_anim * 5.6).sin();
+    let main_col = [0.88, 0.18, 1.0];
+    let core_col = [1.0, 0.93, 1.0];
+
+    if is_genetic {
+        // Authentic YR `YAGNTC_F`: TWO continuous glowing purple-white double-helix spirals
+        // coiling smoothly upward from the base of the extended spire to the blazing top orb!
+        const HELIX_SEGS: usize = 44;
+        const TURNS: f32 = 2.4;
+        for strand in 0..2 {
+            let strand_off = strand as f32 * std::f32::consts::PI;
+            let mut prev = Vec3::ZERO;
+            for i in 0..=HELIX_SEGS {
+                let u = i as f32 / HELIX_SEGS as f32;
+                let r = radius * (1.05 - 0.58 * u) * (0.92 + 0.08 * (u * 12.0 - t_anim * 5.0).sin());
+                let ang = u * TURNS * std::f32::consts::TAU - t_anim * 4.2 + strand_off;
+                let base_p = spire_base.lerp(spire_top, u);
+                let pt = base_p + Vec3::new(ang.cos() * r, 0.0, ang.sin() * r);
+                if i > 0 {
+                    let taper = (u * std::f32::consts::PI).sin().clamp(0.35, 1.0);
+                    let a = vis * taper;
+                    // Rich vivid magenta-purple outer glow
+                    push_beam_segment(
+                        out,
+                        prev,
+                        pt,
+                        cam_forward,
+                        0.046 * (0.75 + 0.25 * pulse),
+                        [main_col[0], main_col[1], main_col[2], 0.62 * a],
+                    );
+                    // Blazing crisp purple-white helix core
+                    push_beam_segment(
+                        out,
+                        prev,
+                        pt,
+                        cam_forward,
+                        0.018,
+                        [core_col[0], core_col[1], core_col[2], 0.98 * a],
+                    );
+                }
+                prev = pt;
+            }
+        }
+        // Blazing purple-white plasma orb at the top node of the extended Genetic Mutator spire!
+        push_glow_disc(
+            out,
+            spire_top,
+            radius * 0.78 * pulse,
+            cam_right,
+            cam_up,
+            [0.86, 0.20, 1.0, 0.72 * vis],
+        );
+        push_glow_disc(
+            out,
+            spire_top,
+            radius * 0.42 * pulse,
+            cam_right,
+            cam_up,
+            [1.0, 0.94, 1.0, 0.98 * vis],
+        );
+        push_star_flare(
+            out,
+            spire_top,
+            radius * 0.85 * pulse,
+            cam_right,
+            cam_up,
+            [0.95, 0.58, 1.0, 0.92 * vis],
+            t_anim * 2.2,
+        );
+    } else {
+        // Authentic YR `YAPPET_G` Psychic Dominator: blazing magenta-purple psychic core orb
+        // pulsing inside the crown cage + crackling violet psychic tendrils
+        let orb_ctr = spire_base.lerp(spire_top, 0.52);
+        push_glow_disc(
+            out,
+            orb_ctr,
+            radius * 0.92 * pulse,
+            cam_right,
+            cam_up,
+            [0.88, 0.16, 1.0, 0.68 * vis],
+        );
+        push_glow_disc(
+            out,
+            orb_ctr,
+            radius * 0.48 * pulse,
+            cam_right,
+            cam_up,
+            [1.0, 0.90, 1.0, 0.96 * vis],
+        );
+        push_star_flare(
+            out,
+            orb_ctr,
+            radius * 0.96 * pulse,
+            cam_right,
+            cam_up,
+            [0.94, 0.42, 1.0, 0.92 * vis],
+            t_anim * 2.6,
+        );
+        let snap = (t_anim * 12.0) as u64;
+        let decay = ((0.60 + 0.40 * vis) * 65536.0) as i32;
+        for k in 0..3u64 {
+            let s = snap.wrapping_mul(43).wrapping_add(seed).wrapping_add(k * 97);
+            let a = ((s % 360) as f32).to_radians();
+            let p0 = orb_ctr + Vec3::new(a.cos() * radius * 0.88, hash_signed(s, 1, 3) * 0.25, a.sin() * radius * 0.88);
+            push_electric_bolt_3d(out, p0, orb_ctr, cam_forward, (s & 0xFFFF) as i32, decay, main_col, core_col);
+        }
     }
 }
 

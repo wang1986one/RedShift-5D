@@ -648,6 +648,10 @@ pub(crate) fn handle_mouse(state: &mut AppState, button: MouseButton, pressed: b
             if let Some(world_3d) = state.renderer.world_3d_renderer.as_mut() {
                 world_3d.mc_env_mut().weather = *wk;
                 world_3d.active_mc_shaderpack_mut().weather = *wk;
+                if *wk != McWeatherKind::Clear && world_3d.mc_env().weather_intensity < 0.25 {
+                    world_3d.mc_env_mut().weather_intensity = 0.65;
+                    world_3d.active_mc_shaderpack_mut().weather_intensity = 0.65;
+                }
             }
             state.platform.window.request_redraw();
             return true;

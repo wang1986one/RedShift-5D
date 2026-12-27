@@ -258,11 +258,28 @@ impl ControlAuthority {
         subject: InternedId,
         houses: &Houses,
     ) -> ControlScope {
-        self.delegated
-            .as_ref()
-            .map_or(ControlScope::None, |grants| {
+        let Some(grants) = self.delegated.as_ref() else {
+            return ControlScope::None;
+        };
+        if let Ok(src_i8) = i8::try_from(source)
+            && let Some(&override_scope) = self.primary_scope_overrides.get(&src_i8)
+        {
+            if override_scope == ControlScope::None {
+                return ControlScope::None;
+            }
+            // Mid-join FPS pilots (source >= initial grants.source_count) inherit UnitsOnly
+            // on the primary crew's delegated campaign houses (e.g. ALL02S Germans/Alliance).
+            let raw = if source >= grants.source_count {
+                grants.scope(0, subject, houses)
+            } else {
                 grants.scope(source, subject, houses)
-            })
+            };
+            if override_scope == ControlScope::UnitsOnly && raw.permits(CommandCapability::Tactical) {
+                return ControlScope::UnitsOnly;
+            }
+            return raw;
+        }
+        grants.scope(source, subject, houses)
     }
 
     /// The caller resolves the admitted source to its primary House before
@@ -281,9 +298,25 @@ impl ControlAuthority {
             if primary == subject {
                 return override_scope;
             }
-            // A source downgraded to UnitsOnly/None never retains delegated FullControl.
-            if !override_scope.permits(CommandCapability::FullControl) {
+            if override_scope == ControlScope::None {
                 return ControlScope::None;
+            }
+            // A source downgraded to UnitsOnly never retains delegated FullControl,
+            // but keeps tactical UnitsOnly over delegated campaign PlayerControl houses
+            // (including mid-joiners sharing source 0's campaign crew).
+            if override_scope == ControlScope::UnitsOnly {
+                let raw = self.delegated.as_ref().map_or(ControlScope::None, |grants| {
+                    if source_index >= grants.source_count {
+                        grants.scope(0, subject, houses)
+                    } else {
+                        grants.scope(source_index, subject, houses)
+                    }
+                });
+                return if raw.permits(CommandCapability::Tactical) {
+                    ControlScope::UnitsOnly
+                } else {
+                    ControlScope::None
+                };
             }
         }
         match &self.delegated {

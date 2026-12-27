@@ -332,7 +332,7 @@ impl AuthoredCampaignStart {
         ini: &crate::rules::ini_parser::IniFile,
     ) -> anyhow::Result<(Vec<u8>, Vec<ControlGrant>)> {
         let sources = self.primary_houses(roster, ini)?;
-        let grants = self
+        let mut grants = self
             .grants
             .iter()
             .map(|grant| {
@@ -351,6 +351,39 @@ impl AuthoredCampaignStart {
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // Stock RA2/YR campaign missions (e.g. ALL02S where Tanya & Rocketeers belong to
+        // secondary `PlayerControl=yes` houses like `Germans`/`Alliance`/`GDI` while Basic.Player
+        // is `Americans`) expect the player crew to select, command, and FPS-possess ALL
+        // non-passive `PlayerControl=yes` houses seamlessly just like single-player campaign.
+        if self.is_stock_mission() {
+            for (source_idx, &primary_house) in sources.iter().enumerate() {
+                let Ok(source) = i8::try_from(source_idx) else {
+                    break;
+                };
+                for (house_idx, house) in roster.houses.iter().enumerate() {
+                    let Ok(house_u8) = u8::try_from(house_idx) else {
+                        break;
+                    };
+                    if house_u8 == primary_house
+                        || house.player_control != Some(true)
+                        || house.name.eq_ignore_ascii_case("Neutral")
+                        || house.name.eq_ignore_ascii_case("Special")
+                    {
+                        continue;
+                    }
+                    if !grants
+                        .iter()
+                        .any(|g| g.source == source && g.house == house_u8)
+                    {
+                        grants.push(ControlGrant {
+                            source,
+                            house: house_u8,
+                            level: ControlGrantLevel::FullControl,
+                        });
+                    }
+                }
+            }
+        }
         Ok((sources, grants))
     }
 }
