@@ -8,7 +8,7 @@
 > [原作与模型权利、署名及侵权反馈](NOTICE.md#rights)
 
 <p align="center"><strong>在战术地图上指挥一支部队，下一秒就能从其中一名士兵的视角参战。</strong></p>
-<p align="center">Windows x64　·　1.1.0　·　单人 / 局域网 / 互联网　·　Rust</p>
+<p align="center">Windows x64　·　1.1.1　·　单人 / 局域网 / 互联网　·　Rust</p>
 <p align="center"><strong>简体中文</strong>　·　<a href="README.en.md">English</a>　·　<a href="#start">快速开始</a>　·　<a href="#coop">联机协作</a>　·　<a href="#architecture">系统架构</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">模型库 ↗</a></p>
 
 ---
@@ -41,7 +41,7 @@
 
 ### 已有 Windows 测试包
 
-1. 完整整合包（`RedShift-5D-1.1.0-win64-full.zip`）已内置客户端、3D 模型与常用光影包，解压至原版游戏目录即可；如使用纯客户端包（`RedShift-5D-1.1.0-win64-player.zip`），请解压到独立目录并保留 `languages`、`config.toml` 和许可文件。
+1. 完整整合包（`RedShift-5D-1.1.1-win64-full.zip`）已内置客户端、3D 模型与常用光影包，解压至原版游戏目录即可；如使用纯客户端包（`RedShift-5D-1.1.1-win64-player.zip`），请解压到独立目录并保留 `languages`、`config.toml` 和许可文件。
 2. 打开 `config.toml`，将 `ra2_dir` 指向包含 `ra2.mix` 和 `ra2md.mix` 的游戏目录。已有完整三维包时，将 `assets_3d_dir` 指向包含 `assets_3d` 和 `assets_3d_parts` 的父目录。相对路径以配置文件为基准。
 3. 启动 `RedShift-5D.exe`，先进入一局遭遇战。按 **F3** 检查视角切换，按 **V** 体验单位直控，按 **F8** 可开启或切换 3D 光影包（Beta）。
 

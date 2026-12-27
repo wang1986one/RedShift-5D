@@ -7,7 +7,7 @@
 > [Game and model rights, credits and removal requests](NOTICE.md#rights)
 
 <p align="center"><strong>Command an army from the tactical map. Step into the fight as one of its soldiers.</strong></p>
-<p align="center">Windows x64　·　1.1.0　·　Single-player / LAN / Internet　·　Rust</p>
+<p align="center">Windows x64　·　1.1.1　·　Single-player / LAN / Internet　·　Rust</p>
 <p align="center"><a href="README.md">简体中文</a>　·　<strong>English</strong>　·　<a href="#start">Quick start</a>　·　<a href="#coop">Multiplayer</a>　·　<a href="#architecture">Architecture</a>　·　<a href="https://github.com/xcjk-tofuture/RedShift-5D-Assets">Models ↗</a></p>
 
 ---
@@ -40,7 +40,7 @@ For example, take control of a tank while a teammate manages the base. Drive aro
 
 ### If you have a Windows test build
 
-1. The all-in-one package (`RedShift-5D-1.1.0-win64-full.zip`) bundles the client, 3D assets and starter shaderpacks; for the client-only package (`RedShift-5D-1.1.0-win64-player.zip`), extract it to its own folder and keep `languages`, `config.toml` and the license files alongside the executable.
+1. The all-in-one package (`RedShift-5D-1.1.1-win64-full.zip`) bundles the client, 3D assets and starter shaderpacks; for the client-only package (`RedShift-5D-1.1.1-win64-player.zip`), extract it to its own folder and keep `languages`, `config.toml` and the license files alongside the executable.
 2. Edit `config.toml`. Point `ra2_dir` at the directory containing `ra2.mix` and `ra2md.mix`. If you have a 3D pack, set `assets_3d_dir` to the **parent** of `assets_3d` and `assets_3d_parts`. Relative paths resolve from the configuration file.
 3. Run `RedShift-5D.exe` and start a skirmish. Try **F3** to change views, **V** to take direct control, and **F8** to configure 3D shaderpacks (Beta).
 
